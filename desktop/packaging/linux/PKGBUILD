@@ -1,0 +1,21 @@
+# Packages the binary built beforehand with cargo. Used by the release build:
+#   REPO_DESKTOP=<path to desktop/> PKGVER=<version> makepkg
+pkgname=camera-studio
+pkgver=${PKGVER:-0.1.0}
+pkgrel=1
+pkgdesc="Use a phone, webcam or DSLR as a studio camera"
+arch=('x86_64')
+url="https://github.com/EvolveWareSolution"
+license=('unknown')
+depends=(qt6-base qt6-declarative qt6-svg gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad
+  gst-plugins-ugly gst-libav systemd-libs hidapi libpulse)
+optdepends=('v4l2loopback-dkms: virtual camera'
+  'gst-plugin-pipewire: screen capture on Wayland'
+  'android-tools: phone over USB'
+  'gphoto2: DSLR over USB'
+  'noto-fonts: Persian text')
+options=('!strip' '!debug')
+
+package() {
+  "${REPO_DESKTOP:?}/packaging/linux/stage.sh" "$pkgdir"
+}

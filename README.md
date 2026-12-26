@@ -46,6 +46,19 @@ and real camera hardware have not been tested yet.
 
 ## Install
 
+### Packages
+
+Download from the [Releases](https://github.com/EvolveWareSolution/camera-studio/releases) page. The background blur
+and face models are included.
+
+| File | For | Install |
+|---|---|---|
+| `.deb` | Ubuntu 24.04+, Debian 13+ | `sudo apt install ./camera-studio_*.deb` |
+| `.rpm` | Current Fedora, with RPM Fusion enabled | `sudo dnf install ./camera-studio-*.rpm` |
+| `.pkg.tar.zst` | Arch-based | `sudo pacman -U camera-studio-*.pkg.tar.zst` |
+
+Reboot once so the virtual camera is loaded. To build from source instead:
+
 ### Linux
 
 Needs Rust 1.85 or newer ([rustup.rs](https://rustup.rs)).

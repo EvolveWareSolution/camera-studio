@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Camera Studio
+Comment=Use a phone, webcam or DSLR as a studio camera
+Exec=camera-studio
+Icon=camera-studio
+Categories=AudioVideo;Video;

@@ -12,7 +12,7 @@ jobs:
       - run: gradle -p android assembleDebug
       - uses: actions/upload-artifact@v7
         with: { name: camera-studio-apk, path: android/app/build/outputs/apk/debug/*.apk }
-  linux:
+  deb:
     runs-on: ubuntu-24.04
     env:
       QMAKE: /usr/lib/qt6/bin/qmake
@@ -21,8 +21,50 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y $(cat desktop/packaging/build-deps.txt)
       - run: cargo test --release --manifest-path desktop/Cargo.toml
       - run: cargo build --release --manifest-path desktop/Cargo.toml
+      - run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
+          desktop/packaging/linux/build-deb.sh "$v" out
       - uses: actions/upload-artifact@v7
-        with: { name: camera-studio-linux, path: "desktop/target/release/camera-studio" }
+        with: { name: camera-studio-deb, path: "out/*.deb", if-no-files-found: error }
+  rpm:
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    env:
+      QMAKE: /usr/bin/qmake6
+    steps:
+      - run: >
+          dnf install -y git tar gzip cargo rust gcc gcc-c++ make pkgconf-pkg-config rpm-build
+          qt6-qtbase-devel qt6-qtdeclarative-devel gstreamer1-devel gstreamer1-plugins-base-devel
+          systemd-devel hidapi-devel
+      - uses: actions/checkout@v7
+      - run: cargo build --release --manifest-path desktop/Cargo.toml
+      - run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
+          rpmbuild -bb --define "repo $PWD/desktop" --define "ver $v" --define "_rpmdir $PWD/out" \
+            desktop/packaging/linux/camera-studio.spec
+      - uses: actions/upload-artifact@v7
+        with: { name: camera-studio-rpm, path: "out/**/*.rpm", if-no-files-found: error }
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    env:
+      QMAKE: /usr/bin/qmake6
+    steps:
+      - run: >
+          pacman -Syu --noconfirm --needed git base-devel rust qt6-base qt6-declarative
+          gstreamer gst-plugins-base-libs systemd-libs hidapi
+      - uses: actions/checkout@v7
+      - run: cargo build --release --manifest-path desktop/Cargo.toml
+      - name: Package
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
+          # makepkg refuses to run as root.
+          useradd -m builder
+          mkdir out && cp desktop/packaging/linux/PKGBUILD out/
+          chown -R builder "$GITHUB_WORKSPACE"
+          su builder -c "cd out && REPO_DESKTOP='$GITHUB_WORKSPACE/desktop' PKGVER='$v' makepkg --nodeps"
+      - uses: actions/upload-artifact@v7
+        with: { name: camera-studio-arch, path: "out/*.pkg.tar.zst", if-no-files-found: error }
   windows:
     runs-on: windows-2022
     env:
@@ -71,3 +113,30 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "installer failed" }
       - uses: actions/upload-artifact@v7
         with: { name: camera-studio-windows, path: desktop/packaging/windows/output/CameraStudio-Setup.exe }
+  release:
+    # On a version tag (v0.1.0): publish everything on the Releases page.
+    # A failed Windows build does not block the other files.
+    needs: [android, deb, rpm, arch, windows]
+    if: >
+      !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.android.result == 'success' &&
+      needs.deb.result == 'success' && needs.rpm.result == 'success' && needs.arch.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: release, merge-multiple: true }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$v" || { echo "Tag $GITHUB_REF_NAME does not match version $v"; exit 1; }
+          git archive --format=tar.gz --prefix="camera-studio-$v/" -o "release/camera-studio-$v-source.tar.gz" HEAD
+          # Some artifacts keep sub-folders; put every file at the top.
+          find release -mindepth 2 -type f -exec mv -t release {} +
+          mv release/app-debug.apk "release/camera-studio-$v-android-debug.apk"
+          cd release
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | xargs sha256sum > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" $(find . -maxdepth 1 -type f) --generate-notes
