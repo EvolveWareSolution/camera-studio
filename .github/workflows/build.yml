@@ -4,31 +4,31 @@ jobs:
   android:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: 17 }
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with: { gradle-version: "8.11.1" }
       - run: gradle -p android assembleDebug
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: camera-studio-apk, path: android/app/build/outputs/apk/debug/*.apk }
   linux:
     runs-on: ubuntu-24.04
     env:
       QMAKE: /usr/lib/qt6/bin/qmake
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y $(cat desktop/packaging/build-deps.txt)
       - run: cargo test --release --manifest-path desktop/Cargo.toml
       - run: cargo build --release --manifest-path desktop/Cargo.toml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: camera-studio-linux, path: "desktop/target/release/camera-studio" }
   windows:
     runs-on: windows-2022
     env:
-      GST_VERSION: "1.26.9"
+      GST_VERSION: "1.26.11"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: jurplel/install-qt-action@v4
         with: { version: "6.8.3", arch: win64_msvc2022_64, cache: true }
       - name: Install GStreamer
@@ -69,5 +69,5 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc "/DDist=$((Resolve-Path desktop\dist).Path)" desktop\packaging\windows\installer.iss
           if ($LASTEXITCODE -ne 0) { throw "installer failed" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: camera-studio-windows, path: desktop/packaging/windows/output/CameraStudio-Setup.exe }
