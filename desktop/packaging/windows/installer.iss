@@ -7,6 +7,7 @@ AppVersion=0.1.0
 AppPublisher=Peter Hamilton
 AppPublisherURL=https://github.com/EvolveWareSolution
 AppSupportURL=https://github.com/EvolveWareSolution
+LicenseFile=..\..\..\LICENSE
 DefaultDirName={autopf}\{#Name}
 DefaultGroupName={#Name}
 ArchitecturesAllowed=x64

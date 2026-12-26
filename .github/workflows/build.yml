@@ -24,6 +24,11 @@ jobs:
       - run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
           desktop/packaging/linux/build-deb.sh "$v" out
+          # Same binary, packaged with Qt and GStreamer inside.
+          sudo apt-get install -y $(cat desktop/packaging/runtime-deps.txt)
+          desktop/packaging/linux/build-appimage.sh "$v" appimage
+      - uses: actions/upload-artifact@v7
+        with: { name: camera-studio-appimage, path: "appimage/*.AppImage", if-no-files-found: error }
       - uses: actions/upload-artifact@v7
         with: { name: camera-studio-deb, path: "out/*.deb", if-no-files-found: error }
   rpm:

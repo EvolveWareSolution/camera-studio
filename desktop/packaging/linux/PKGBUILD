@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Use a phone, webcam or DSLR as a studio camera"
 arch=('x86_64')
 url="https://github.com/EvolveWareSolution"
-license=('unknown')
+license=('GPL-3.0-only')
 depends=(qt6-base qt6-declarative qt6-svg gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad
   gst-plugins-ugly gst-libav systemd-libs hidapi libpulse)
 optdepends=('v4l2loopback-dkms: virtual camera'

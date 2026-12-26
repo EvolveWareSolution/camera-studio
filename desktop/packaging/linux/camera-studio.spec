@@ -6,7 +6,7 @@ Name:           camera-studio
 Version:        %{ver}
 Release:        1%{?dist}
 Summary:        Use a phone, webcam or DSLR as a studio camera
-License:        LicenseRef-Unspecified
+License:        GPL-3.0-only
 URL:            https://github.com/EvolveWareSolution
 
 Requires:       qt6-qtbase qt6-qtdeclarative qt6-qtsvg
@@ -26,6 +26,8 @@ Scenes, effects, recording, streaming and a virtual camera.
 %files
 /usr/bin/camera-studio
 /usr/share/camera-studio
+%license /usr/share/licenses/camera-studio/LICENSE
+%doc /usr/share/doc/camera-studio/copyright
 /usr/share/applications/camera-studio.desktop
 /usr/share/icons/hicolor/64x64/apps/camera-studio.png
 /usr/lib/modules-load.d/camera-studio.conf

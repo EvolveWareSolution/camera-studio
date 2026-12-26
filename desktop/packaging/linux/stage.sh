@@ -10,6 +10,8 @@ install -Dm755 "$bin" "$d/usr/bin/camera-studio"
 install -Dm644 -t "$d/usr/share/camera-studio/models" "$desktop"/models/*
 install -Dm644 "$desktop/packaging/icon.png" "$d/usr/share/icons/hicolor/64x64/apps/camera-studio.png"
 install -Dm644 "$desktop/packaging/linux/camera-studio.desktop" "$d/usr/share/applications/camera-studio.desktop"
+install -Dm644 "$desktop/../LICENSE" "$d/usr/share/licenses/camera-studio/LICENSE"
+install -Dm644 "$desktop/../LICENSE" "$d/usr/share/doc/camera-studio/copyright"
 # Virtual camera: load v4l2loopback at boot with our name.
 install -d "$d/usr/lib/modules-load.d" "$d/usr/lib/modprobe.d"
 echo v4l2loopback > "$d/usr/lib/modules-load.d/camera-studio.conf"

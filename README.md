@@ -53,11 +53,13 @@ and face models are included.
 
 | File | For | Install |
 |---|---|---|
+| `.AppImage` | Distributions from 2024 or newer (glibc 2.39+) | `chmod +x camera-studio-*.AppImage`, then run it |
 | `.deb` | Ubuntu 24.04+, Debian 13+ | `sudo apt install ./camera-studio_*.deb` |
 | `.rpm` | Current Fedora, with RPM Fusion enabled | `sudo dnf install ./camera-studio-*.rpm` |
 | `.pkg.tar.zst` | Arch-based | `sudo pacman -U camera-studio-*.pkg.tar.zst` |
 
-Reboot once so the virtual camera is loaded. To build from source instead:
+The AppImage does not set up the system: the virtual camera (v4l2loopback), `adb` and `gphoto2` come from your
+distribution. With the other packages, reboot once so the virtual camera is loaded. To build from source instead:
 
 ### Linux
 
@@ -152,6 +154,11 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
 | `desktop/` | Rust engine and Qt Quick interface |
 | `android/` | Kotlin and Jetpack Compose phone app |
 | `.github/workflows/` | Builds for Android, Linux and Windows |
+
+## License
+
+Copyright (C) 2026 Peter Hamilton. Released under the [GNU General Public License v3.0](LICENSE), without any warranty.
+The bundled models are under Apache-2.0 and the Windows virtual camera filter is under MIT.
 
 ## Author
 

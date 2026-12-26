@@ -73,7 +73,11 @@ pub fn browser() -> Option<PathBuf> {
 }
 
 pub fn set_autostart(on: bool) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
+    // Inside an AppImage the executable lives in a temporary mount: start the AppImage itself.
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(p) => PathBuf::from(p),
+        None => std::env::current_exe()?,
+    };
     #[cfg(windows)]
     {
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
