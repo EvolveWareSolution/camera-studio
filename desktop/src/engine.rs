@@ -1,0 +1,655 @@
+//! One thread that turns the configuration into running sources and outputs.
+use crate::audio::{Mixer, VirtualMic, BLOCK, RATE};
+use crate::config::{load_json, save_json, Config};
+use crate::effects::{self, Analyzer, Background};
+use crate::frame::{Frame, Shared, View};
+use crate::media::{self, Latest, Pipe};
+use crate::output::Output;
+use crate::vcam::{self, VirtualCam};
+use crate::scene::{Layer, Scenes};
+use crate::server::Server;
+use crate::services::{self, TwitchChat, WebOverlay};
+use crate::text::Text;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const DESTINATIONS: &[(&str, &str)] = &[
+    ("Twitch", "rtmp://live.twitch.tv/app"),
+    ("YouTube", "rtmp://a.rtmp.youtube.com/live2"),
+    // These give each account its own server URL.
+    ("Kick", ""),
+    ("Instagram", "rtmps://live-upload.instagram.com:443/rtmp"),
+    ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp"),
+    ("Custom RTMP", ""),
+];
+
+/// What the UI reads.
+#[derive(Default)]
+pub struct Snapshot {
+    pub preview: Option<Shared>,
+    pub status: String,
+    pub notice: String,
+    pub level: f32,
+    pub live: bool,
+}
+
+pub struct App {
+    pub cfg: Arc<Config>,
+    pub server: Server,
+    pub scenes: Mutex<Scenes>,
+    pub view: Mutex<Snapshot>,
+    pub quit: AtomicBool,
+}
+
+impl App {
+    pub fn notice(&self, s: impl Into<String>) {
+        let s = s.into();
+        eprintln!("{s}");
+        self.view.lock().unwrap().notice = s;
+    }
+}
+
+pub fn start(cfg: Arc<Config>, port: u16) -> anyhow::Result<(Arc<App>, std::thread::JoinHandle<()>)> {
+    let mixer = Mixer::new();
+    let server = Server::start(cfg.clone(), mixer.phone.clone(), port)?;
+    let app = Arc::new(App { cfg, server, scenes: Mutex::new(Scenes::load()), view: Default::default(), quit: false.into() });
+    let a = app.clone();
+    let t = std::thread::spawn(move || Engine::new(a, mixer).run());
+    Ok((app, t))
+}
+
+struct Source {
+    _pipe: Pipe,
+    _handle: media::ScreenHandle,
+    latest: Latest,
+}
+
+struct Engine {
+    app: Arc<App>,
+    mixer: Mixer,
+    vmic: Option<VirtualMic>,
+    sources: HashMap<&'static str, Source>,
+    failed: HashMap<&'static str, Instant>,
+    vcam: Option<VirtualCam>,
+    records: Vec<(String, Output)>,
+    streams: Vec<(String, Output)>,
+    analyzer: Analyzer,
+    text: Text,
+    images: HashMap<String, Vec<(Shared, u32)>>,
+    web: HashMap<u32, WebOverlay>,
+    chat: Option<TwitchChat>,
+    deck: Option<Arc<AtomicBool>>,
+    framing: (f32, f32, f32),
+    last_scene: String,
+    transition: Option<(Frame, Instant)>,
+    canvas: Frame,
+    sent_phone: Value,
+    autostart: Option<bool>,
+    tick: u64,
+}
+
+fn size_of(cfg: &Config) -> (usize, usize) {
+    let pro = services::is_pro(&cfg.text("license.key"));
+    match cfg.text("video.resolution").split(' ').next() {
+        Some("1080p") if pro => (1920, 1080),
+        Some("4K") if pro => (3840, 2160),
+        _ => (1280, 720),
+    }
+}
+fn fps_of(cfg: &Config) -> u32 {
+    cfg.text("video.fps").split(' ').next().and_then(|s| s.parse().ok()).unwrap_or(30)
+}
+
+fn stamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()
+}
+
+impl Engine {
+    fn new(app: Arc<App>, mixer: Mixer) -> Engine {
+        Engine {
+            app,
+            mixer,
+            vmic: None,
+            sources: HashMap::new(),
+            failed: HashMap::new(),
+            vcam: None,
+            records: Vec::new(),
+            streams: Vec::new(),
+            analyzer: Analyzer::start(),
+            text: Text::new(),
+            images: HashMap::new(),
+            web: HashMap::new(),
+            chat: None,
+            deck: None,
+            framing: (1.0, 0.5, 0.5),
+            last_scene: String::new(),
+            transition: None,
+            canvas: Frame::new(1280, 720, [0, 0, 0, 255]),
+            sent_phone: Value::Null,
+            autostart: None,
+            tick: 0,
+        }
+    }
+
+    fn run(mut self) {
+        let app = self.app.clone();
+        let cfg = app.cfg.clone();
+        let mut next_video = Instant::now();
+        let mut next_audio = Instant::now();
+        let audio_step = Duration::from_micros((BLOCK * 1_000_000 / RATE) as u64);
+        while !app.quit.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            // Audio catches up if a heavy video frame delayed us.
+            while next_audio <= now {
+                let pcm = self.mixer.block(&cfg);
+                self.records.iter().chain(&self.streams).for_each(|(_, o)| o.audio(&pcm));
+                next_audio += audio_step;
+                if now.saturating_duration_since(next_audio) > Duration::from_millis(300) {
+                    next_audio = now;
+                }
+            }
+            if next_video <= now {
+                let fps = fps_of(&cfg);
+                if self.tick % 15 == 0 {
+                    self.reconcile();
+                }
+                self.outputs();
+                self.render();
+                self.tick += 1;
+                next_video += Duration::from_secs_f64(1.0 / fps as f64);
+                next_video = next_video.max(now);
+            }
+            std::thread::sleep(next_video.min(next_audio).saturating_duration_since(Instant::now()));
+        }
+        // Dropping the outputs finalises recordings.
+        self.records.clear();
+        self.streams.clear();
+    }
+
+    fn source(&mut self, key: &'static str, want: bool, open: fn(Latest) -> anyhow::Result<(Pipe, media::ScreenHandle)>) {
+        if let Some(err) = self.sources.get(key).and_then(|s| s._pipe.error()) {
+            self.app.notice(format!("{key}: {err}"));
+            self.sources.remove(key);
+            self.failed.insert(key, Instant::now());
+        }
+        if !want {
+            self.sources.remove(key);
+            self.failed.remove(key);
+            return;
+        }
+        if self.sources.contains_key(key) || self.failed.get(key).is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        let latest = Latest::default();
+        match open(latest.clone()) {
+            Ok((pipe, handle)) => {
+                self.sources.insert(key, Source { _pipe: pipe, _handle: handle, latest });
+            }
+            Err(e) => {
+                self.app.notice(format!("{key}: {e:#}"));
+                self.failed.insert(key, Instant::now());
+                if key == "screen" {
+                    self.app.cfg.set("source.screen", json!(false));
+                }
+            }
+        }
+    }
+
+    fn reconcile(&mut self) {
+        let app = self.app.clone();
+        let cfg = &app.cfg;
+        self.source("webcam", cfg.flag("source.webcam"), |l| Ok((media::webcam(l)?, Default::default())));
+        self.source("dslr", cfg.flag("source.dslr"), |l| Ok((media::dslr(l)?, Default::default())));
+        self.source("screen", cfg.flag("source.screen"), media::screen);
+
+        // Keep the USB tunnel alive while waiting for a phone.
+        if cfg.flag("source.usb") && self.tick % 150 == 0 && app.server.phone.lock().unwrap().connected.is_none() {
+            app.server.adb(false);
+        }
+
+        let virtual_on = cfg.flag("virtualCamera");
+        if virtual_on != self.vmic.is_some() && self.tick % 300 == 0 {
+            self.vmic = virtual_on.then(VirtualMic::create).flatten();
+        }
+        self.mixer.reconcile(cfg, self.vmic.as_ref());
+
+        let channel = cfg.text("chat.channel").to_lowercase();
+        if self.chat.as_ref().map_or("", |c| c.channel.as_str()) != channel {
+            self.chat = (!channel.is_empty()).then(|| TwitchChat::start(&channel));
+        }
+
+        match (cfg.flag("devices.streamdeck"), &self.deck) {
+            (true, None) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let names = app.scenes.lock().unwrap().0.iter().map(|s| s.name.clone()).collect();
+                services::streamdeck(cfg.clone(), names, stop.clone());
+                self.deck = Some(stop);
+            }
+            (false, Some(stop)) => {
+                stop.store(true, Ordering::Relaxed);
+                self.deck = None;
+            }
+            _ => {}
+        }
+
+        let auto = cfg.flag("general.autostart");
+        if self.autostart != Some(auto) {
+            self.autostart = Some(auto);
+            if let Err(e) = crate::platform::set_autostart(auto) {
+                app.notice(format!("autostart: {e:#}"));
+            }
+        }
+
+        // Tell the phone about anything it shows or applies in hardware.
+        let state: serde_json::Map<String, Value> = cfg
+            .snapshot()
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("phone.") || k.starts_with("image.") || ["muted", "live", "video.resolution", "video.fps", "video.codec", "audio.mic", "general.language", "general.theme"].contains(&k.as_str()))
+            .collect();
+        let state = json!({ "state": state });
+        let connected = app.server.phone.lock().unwrap().connected.is_some();
+        if !connected {
+            self.sent_phone = Value::Null;
+        } else if self.sent_phone != state {
+            app.server.send(state.clone());
+            self.sent_phone = state;
+        }
+    }
+
+    fn folder(&self) -> std::path::PathBuf {
+        self.app.cfg.text("rec.folder").into()
+    }
+
+    fn outputs(&mut self) {
+        let app = self.app.clone();
+        let cfg = &app.cfg;
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        let fps = fps_of(cfg);
+
+        // Virtual camera
+        match (cfg.flag("virtualCamera"), &self.vcam) {
+            (true, None) if self.tick % 90 == 0 => {
+                if vcam::ready() {
+                    self.vcam = VirtualCam::open(w, h, fps).map_err(|e| app.notice(format!("virtual camera: {e:#}"))).ok();
+                } else if self.tick == 0 {
+                    // Say so once, at startup.
+                    app.notice(vcam::SETUP_HINT);
+                }
+            }
+            (false, Some(_)) => self.vcam = None,
+            (true, Some(v)) if v.broken((w, h)) => self.vcam = None,
+            _ => {}
+        }
+
+        // Recording
+        let ext = cfg.text("rec.format").to_lowercase();
+        if cfg.flag("record") && self.records.is_empty() {
+            let base = stamp();
+            let mut plan = vec![("program".to_string(), (w, h))];
+            if cfg.flag("out.both") {
+                plan.push(("portrait".into(), portrait_size(w, h)));
+            }
+            if cfg.flag("out.separate") {
+                for (name, f) in self.live_sources() {
+                    plan.push((name, (f.w & !1, f.h & !1)));
+                }
+            }
+            for (name, (ow, oh)) in plan {
+                let path = self.folder().join(format!("{base}_{name}.{ext}"));
+                match Output::record(cfg, path, ow, oh, fps) {
+                    Ok(o) => self.records.push((name, o)),
+                    Err(e) => {
+                        app.notice(format!("recording: {e:#}"));
+                        cfg.set("record", json!(false));
+                    }
+                }
+            }
+        } else if !cfg.flag("record") && !self.records.is_empty() {
+            self.records.clear();
+            app.notice(format!("Saved to {}", self.folder().display()));
+        }
+
+        // Streaming
+        if cfg.flag("live") && self.streams.is_empty() {
+            let keys = load_json("stream.json");
+            let get = |k: String| keys.get(&k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            for (name, default) in DESTINATIONS.iter().filter(|(n, _)| cfg.flag(&format!("dest.{n}"))) {
+                let server = Some(get(format!("{name}.url"))).filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string());
+                let key = get(format!("{name}.key"));
+                if !server.starts_with("rtmp") {
+                    app.notice(format!("{name}: set the server URL in Settings, Stream"));
+                    continue;
+                }
+                if key.is_empty() && !name.starts_with("Custom") {
+                    app.notice(format!("{name}: set the stream key in Settings, Stream"));
+                    continue;
+                }
+                let url = if key.is_empty() { server } else { format!("{}/{key}", server.trim_end_matches('/')) };
+                // Vertical platforms get the portrait cut when both orientations are on.
+                let portrait = cfg.flag("out.both") && *name == "Instagram";
+                let (ow, oh) = if portrait { portrait_size(w, h) } else { (w, h) };
+                match Output::stream(cfg, &url, ow, oh, fps) {
+                    Ok(o) => self.streams.push((if portrait { "portrait".into() } else { name.to_string() }, o)),
+                    Err(e) => app.notice(format!("{name}: {e:#}")),
+                }
+            }
+            if self.streams.is_empty() {
+                if app.view.lock().unwrap().notice.is_empty() {
+                    app.notice("Choose a destination in the Live tab");
+                }
+                cfg.set("live", json!(false));
+            }
+        } else if !cfg.flag("live") && !self.streams.is_empty() {
+            self.streams.clear();
+        }
+        self.streams.retain(|(name, o)| match o.error() {
+            Some(e) => {
+                app.notice(format!("{name}: {e}"));
+                false
+            }
+            None => true,
+        });
+        if cfg.flag("live") && self.streams.is_empty() {
+            cfg.set("live", json!(false));
+        }
+    }
+
+    /// Every source currently delivering pictures, in priority order.
+    fn live_sources(&self) -> Vec<(String, Shared)> {
+        let cfg = &self.app.cfg;
+        let fresh = |l: &Latest| l.lock().unwrap().as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(f, _)| f.clone());
+        let mut out = Vec::new();
+        {
+            let p = self.app.server.phone.lock().unwrap();
+            if cfg.flag(if p.usb { "source.usb" } else { "source.wifi" }) {
+                for ((name, v), turn) in ["phone", "phone2"].iter().zip(&p.video).zip(p.rotation) {
+                    if let Some(f) = fresh(v) {
+                        out.push((name.to_string(), upright(f, turn)));
+                    }
+                }
+            }
+        }
+        for key in ["dslr", "webcam"] {
+            if let Some(f) = self.sources.get(key).and_then(|s| fresh(&s.latest)) {
+                out.push((key.into(), f));
+            }
+        }
+        out
+    }
+
+    fn image(&mut self, path: &str) -> Option<Shared> {
+        let frames = self.images.entry(path.to_string()).or_insert_with(|| load_image(path));
+        let total: u32 = frames.iter().map(|f| f.1).sum();
+        if total == 0 {
+            return frames.first().map(|f| f.0.clone());
+        }
+        let mut at = (self.tick * 33 % total as u64) as u32;
+        frames.iter().find(|f| {
+            let hit = at < f.1;
+            at = at.saturating_sub(f.1);
+            hit
+        })
+        .map(|f| f.0.clone())
+    }
+
+    /// Camera picture with the Image and Effects tabs applied.
+    fn process(&mut self, src: &Frame, phone: bool, w: usize, h: usize) -> (Frame, View) {
+        let cfg = self.app.cfg.clone();
+        let mut view = View {
+            mirror: cfg.flag("image.mirror"),
+            rotate: cfg.num("image.rotate") as u16,
+            // The phone zooms optically/in-sensor itself.
+            zoom: if phone { 1.0 } else { cfg.num("image.zoom") },
+            ..View::default()
+        };
+        // Work at output resolution, without zoom or mirroring yet.
+        let turned = view.rotate % 180 != 0;
+        let (sw, sh) = if turned { (src.h, src.w) } else { (src.w, src.h) };
+        let k = (w as f32 / sw as f32).max(h as f32 / sh as f32).min(1.0);
+        let (pw, ph) = (((sw as f32 * k) as usize).max(2), ((sh as f32 * k) as usize).max(2));
+        let mut pic = Frame::new(pw, ph, [0, 0, 0, 255]);
+        pic.draw(src, [0, 0, pw as i32, ph as i32], View { rotate: view.rotate, ..View::default() }, 1.0);
+        view.rotate = 0;
+
+        let bg = cfg.text("fx.background");
+        let depth = cfg.num("fx.depth");
+        let framing = cfg.flag("image.autoFraming");
+        let (fill, spot, ar) = (cfg.num("fx.fill"), cfg.flag("fx.spotlight"), cfg.text("fx.ar"));
+        let want_mask = bg != "Original" || depth > 0.0;
+        let want_face = framing || fill > 0.0 || spot || ar == "Glasses";
+        if self.tick % 2 == 0 {
+            self.analyzer.submit(Arc::new(pic.clone()), want_mask, want_face);
+        }
+        let analysis = self.analyzer.result.lock().unwrap().clone();
+        let face = analysis.face.filter(|_| want_face);
+
+        if let Some(mask) = analysis.mask.filter(|_| want_mask) {
+            let replacement = (bg == "Replace").then(|| self.image(&cfg.text("fx.backgroundImage"))).flatten();
+            let choice = match bg.as_str() {
+                "Blur" => Background::Blur(3 + depth as usize),
+                "Replace" => replacement.as_deref().map_or(Background::Keep, Background::Replace),
+                "Remove" => Background::Remove,
+                _ => Background::Blur(depth as usize),
+            };
+            effects::background(&mut pic, &mask, choice);
+        }
+        effects::grade(&mut pic, &effects::Grade {
+            exposure: if phone { 0.0 } else { cfg.num("image.exposure") },
+            white_balance: cfg.num("image.whiteBalance"),
+            saturation: cfg.num("image.saturation"),
+            contrast: cfg.num("image.contrast"),
+            low_light: cfg.flag("fx.lowLight"),
+        });
+        effects::retouch(&mut pic, cfg.num("fx.retouch"));
+        effects::light(&mut pic, face, fill, spot);
+        effects::ar(&mut pic, &ar, face, self.tick);
+
+        // Smoothly follow the face when auto framing.
+        let target = match face.filter(|_| framing) {
+            Some(f) => ((0.28 / f.w.max(0.05)).clamp(1.0, 2.2), f.cx, f.cy + 0.08),
+            None => (1.0, 0.5, 0.5),
+        };
+        let e = |a: f32, b: f32| a + (b - a) * 0.08;
+        self.framing = (e(self.framing.0, target.0), e(self.framing.1, target.1), e(self.framing.2, target.2));
+        if framing {
+            view.zoom *= self.framing.0;
+            view.cx = self.framing.1;
+            view.cy = self.framing.2;
+        }
+        (pic, view)
+    }
+
+    fn render(&mut self) {
+        let app = self.app.clone();
+        let cfg = app.cfg.clone();
+        let (w, h) = size_of(&cfg);
+        let scene_name = cfg.text("scene");
+        if scene_name != self.last_scene {
+            let kind = cfg.text("layout.transition");
+            self.transition = (!self.last_scene.is_empty() && kind != "Cut").then(|| (self.canvas.clone(), Instant::now()));
+            self.last_scene = scene_name.clone();
+        }
+        let mut layers: Vec<Layer> = {
+            let s = app.scenes.lock().unwrap();
+            s.0.iter().find(|s| s.name == scene_name).or(s.0.first()).map(|s| s.layers.clone()).unwrap_or_default()
+        };
+        let cameras = self.live_sources();
+        // The layout switches apply to the current scene's cameras.
+        let cam = |id, idx: &str, rect| Layer { id, kind: "camera".into(), value: idx.into(), rect, visible: true, grouped: false };
+        if cfg.flag("layout.split") {
+            layers.retain(|l| l.kind != "camera");
+            layers.insert(0, cam(0, "0", [0.0, 0.0, 0.5, 1.0]));
+            layers.insert(1, cam(0, "1", [0.5, 0.0, 0.5, 1.0]));
+        } else if cfg.flag("layout.pip") && cameras.len() > 1 {
+            layers.push(cam(0, "1", [0.72, 0.04, 0.25, 0.25]));
+        }
+
+        let mut canvas = Frame::new(w, h, [0, 0, 0, 255]);
+        let mut processed: Option<(Frame, View)> = None;
+        self.web.retain(|id, _| layers.iter().any(|l| l.id == *id));
+        for l in layers.iter().filter(|l| l.visible) {
+            let r = [
+                (l.rect[0] * w as f32) as i32,
+                (l.rect[1] * h as f32) as i32,
+                (l.rect[2] * w as f32) as i32,
+                (l.rect[3] * h as f32) as i32,
+            ];
+            let unit = h as f32 / 720.0;
+            match l.kind.as_str() {
+                "camera" => {
+                    let idx: usize = l.value.parse().unwrap_or(0);
+                    let Some((name, f)) = cameras.get(idx) else { continue };
+                    let phone = name.starts_with("phone");
+                    if idx == 0 {
+                        if processed.is_none() {
+                            processed = Some(self.process(f, phone, w, h));
+                        }
+                        let (pic, view) = processed.as_ref().unwrap();
+                        canvas.draw(pic, r, *view, 1.0);
+                    } else {
+                        canvas.draw(f, r, View::default(), 1.0);
+                    }
+                }
+                "screen" => {
+                    if let Some(f) = self.sources.get("screen").and_then(|s| s.latest.lock().unwrap().as_ref().map(|x| x.0.clone())) {
+                        canvas.draw(&f, r, View { cover: false, ..View::default() }, 1.0);
+                    }
+                }
+                "image" | "background" => {
+                    if let Some(img) = self.image(&l.value) {
+                        canvas.draw(&img, r, View { cover: l.kind == "background", ..View::default() }, 1.0);
+                    }
+                }
+                "text" => self.text.draw(&mut canvas, &l.value, r[0], r[1], r[2], 56.0 * unit),
+                "lowerthird" => {
+                    canvas.fill(r, [20, 22, 24, 215]);
+                    canvas.fill([r[0], r[1], (8.0 * unit) as i32, r[3]], accent(&cfg.text("general.theme")));
+                    self.text.draw(&mut canvas, &l.value, r[0] + (24.0 * unit) as i32, r[1] + (12.0 * unit) as i32, r[2], 32.0 * unit);
+                }
+                "chat" => {
+                    canvas.fill(r, [0, 0, 0, 140]);
+                    let lines = self.chat.as_ref().map(|c| c.lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                    let text = if lines.is_empty() { "Chat" } else { &lines };
+                    self.text.draw(&mut canvas, text, r[0] + 8, r[1] + 8, r[2] - 16, 20.0 * unit);
+                }
+                "web" => {
+                    let o = self.web.entry(l.id).or_insert_with(|| WebOverlay::start(&l.value, r[2].max(64) as usize, r[3].max(64) as usize));
+                    let f = o.frame.lock().unwrap().clone();
+                    if let Some(f) = f {
+                        canvas.draw(&f, r, View::default(), 1.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((old, at)) = &self.transition {
+            let t = at.elapsed().as_secs_f32() / 0.35;
+            if t >= 1.0 || (old.w, old.h) != (w, h) {
+                self.transition = None;
+            } else if cfg.text("layout.transition") == "Slide" {
+                canvas.draw(old, [-(t * w as f32) as i32, 0, w as i32, h as i32], View::default(), 1.0);
+            } else {
+                canvas.draw(old, [0, 0, w as i32, h as i32], View::default(), 1.0 - t);
+            }
+        }
+        self.canvas = canvas;
+
+        if let Some(v) = &mut self.vcam {
+            v.send(&self.canvas);
+        }
+        let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
+            let (pw, ph) = portrait_size(w, h);
+            let mut p = Frame::new(pw, ph, [0, 0, 0, 255]);
+            p.draw(&self.canvas, [0, 0, pw as i32, ph as i32], View::default(), 1.0);
+            p
+        });
+        for (name, o) in self.records.iter().chain(&self.streams) {
+            match name.as_str() {
+                "portrait" => portrait.iter().for_each(|p| o.video(p)),
+                n => match cameras.iter().find(|c| c.0 == n) {
+                    Some((_, f)) => o.video(&crop_even(f, o.size)),
+                    None => o.video(&self.canvas),
+                },
+            }
+        }
+
+        let connected = app.server.phone.lock().unwrap().connected.clone();
+        let live = !self.streams.is_empty();
+        let mut state = if live { "Live" } else if self.records.is_empty() { "Ready" } else { "Recording" }.to_string();
+        state = format!("{state}, {}p {} fps", h, fps_of(&cfg));
+        if let Some(n) = connected {
+            state = format!("{state} · {n}");
+        }
+        let anything = !cameras.is_empty() || layers.iter().any(|l| l.visible && l.kind != "camera" && l.kind != "screen") || self.sources.contains_key("screen");
+        let mut v = app.view.lock().unwrap();
+        v.preview = anything.then(|| Arc::new(self.canvas.clone()));
+        v.status = state;
+        v.level = self.mixer.level;
+        v.live = live;
+    }
+}
+
+fn upright(f: Shared, degrees: u16) -> Shared {
+    if degrees == 0 {
+        return f;
+    }
+    let (w, h) = if degrees % 180 != 0 { (f.h, f.w) } else { (f.w, f.h) };
+    let mut out = Frame::new(w, h, [0, 0, 0, 255]);
+    out.draw(&f, [0, 0, w as i32, h as i32], View { rotate: degrees, ..View::default() }, 1.0);
+    Arc::new(out)
+}
+
+fn accent(theme: &str) -> [u8; 4] {
+    match theme {
+        "Midnight" => [110, 168, 254, 255],
+        "Forest" => [123, 198, 126, 255],
+        "Violet" => [179, 157, 255, 255],
+        "Rose" => [244, 143, 177, 255],
+        "Amber" => [242, 184, 75, 255],
+        "Light" => [0, 105, 95, 255],
+        "Neon" => [200, 245, 60, 255],
+        _ => [77, 182, 172, 255],
+    }
+}
+
+fn portrait_size(_w: usize, h: usize) -> (usize, usize) {
+    ((h * 9 / 16) & !1, h)
+}
+fn crop_even(f: &Frame, (w, h): (usize, usize)) -> Frame {
+    let mut out = Frame::new(w, h, [0, 0, 0, 255]);
+    out.draw(f, [0, 0, w as i32, h as i32], View::default(), 1.0);
+    out
+}
+
+/// Still images and animated GIFs, with per-frame delays in milliseconds.
+fn load_image(path: &str) -> Vec<(Shared, u32)> {
+    use image::AnimationDecoder;
+    let to = |i: image::RgbaImage| Arc::new(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw() });
+    if path.to_lowercase().ends_with(".gif") {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)) {
+                return dec
+                    .into_frames()
+                    .take(300)
+                    .flatten()
+                    .map(|f| {
+                        let (n, d) = f.delay().numer_denom_ms();
+                        (to(f.into_buffer()), (n / d.max(1)).max(20))
+                    })
+                    .collect();
+            }
+        }
+    }
+    image::open(path).map(|i| vec![(to(i.to_rgba8()), 0)]).unwrap_or_default()
+}
+
+pub fn save_stream_field(k: &str, v: &str) {
+    let mut m = load_json("stream.json");
+    m.insert(k.into(), v.into());
+    save_json("stream.json", &m);
+}
+

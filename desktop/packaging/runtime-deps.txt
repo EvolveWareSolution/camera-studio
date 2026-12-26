@@ -1,0 +1,7 @@
+qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts
+qml6-module-qtquick-window qml6-module-qtquick-templates qml6-module-qtqml-workerscript
+qml6-module-qtquick-dialogs qml6-module-qt-labs-platform qml6-module-qt-labs-folderlistmodel libqt6svg6
+gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-x
+gstreamer1.0-pipewire
+v4l2loopback-dkms adb gphoto2 pulseaudio-utils fonts-noto-core

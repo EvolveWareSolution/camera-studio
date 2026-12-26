@@ -1,0 +1,146 @@
+<div align="center">
+
+<img src="desktop/packaging/icon.png" width="96" alt="Camera Studio icon">
+
+# Camera Studio
+
+**Turn an Android phone, webcam or DSLR into a studio camera for Linux and Windows.**
+
+[![build](https://github.com/EvolveWareSolution/camera-studio/actions/workflows/build.yml/badge.svg)](https://github.com/EvolveWareSolution/camera-studio/actions/workflows/build.yml)
+![version](https://img.shields.io/badge/version-0.1.0-blue)
+![platforms](https://img.shields.io/badge/desktop-Linux%20%7C%20Windows-informational)
+![phone](https://img.shields.io/badge/phone-Android%2011%2B-3ddc84)
+
+[Features](#features) · [Screenshots](#screenshots) · [Install](#install) · [Connect a phone](#connect-a-phone) · [Usage](#usage)
+
+<img src="docs/screenshots/main.png" alt="Camera Studio main window in the Neon theme">
+
+</div>
+
+## Features
+
+| | |
+|---|---|
+| **Sources** | Phone over USB or Wi-Fi, webcam, DSLR / mirrorless, screen capture |
+| **Scenes** | Ready-made and custom scenes, picture in picture, split view, text, image, GIF and web overlays |
+| **Image** | Lens, zoom, focus, exposure, white balance, presets, auto framing |
+| Effects | Background blur or replacement, retouch, spotlight, low-light compensation, AR effects |
+| **Audio** | Phone or computer microphone, noise suppression, virtual microphone |
+| **Output** | Virtual camera, recording (MP4 / MKV, H.264 / HEVC), RTMP streaming |
+| **Interface** | Eight color themes, English and Persian (right-to-left), Stream Deck support |
+
+## Screenshots
+
+| Background blur | Settings |
+|---|---|
+| ![Effects panel](docs/screenshots/effects.png) | ![Settings dialog](docs/screenshots/settings.png) |
+| **Persian, right-to-left** | **Light theme** |
+| ![Persian interface](docs/screenshots/persian.png) | ![Light theme](docs/screenshots/light.png) |
+
+<sub>Taken on Linux with a simulated phone. The person in the video is an AI-generated image.</sub>
+
+## Project status
+
+Early release. The desktop app is tested on Ubuntu 24.04 with a simulated phone. The Windows build, the Android app
+and real camera hardware have not been tested yet.
+
+## Install
+
+### Linux
+
+Needs Rust 1.85 or newer ([rustup.rs](https://rustup.rs)).
+
+```sh
+git clone https://github.com/EvolveWareSolution/camera-studio.git
+cd camera-studio
+desktop/packaging/install.sh
+camera-studio
+```
+
+| Distribution family | Notes |
+|---|---|
+| Debian, Ubuntu (apt) | Needs Qt 6 |
+| Arch (pacman) | Does a full system upgrade |
+| Fedora, RHEL (dnf) | Enables RPM Fusion and, on RHEL, EPEL |
+
+- `desktop/packaging/install.sh --check` lists the packages your repositories have, without installing.
+- `desktop/packaging/uninstall.sh` removes the app (`--keep-config` keeps settings). Recordings and distribution packages are kept.
+- Virtual camera: **Settings > Devices > Reinstall virtual camera** loads v4l2loopback. Other apps then see the camera
+  "Camera Studio" and the microphone "CameraStudioMic".
+- Without a window: `camera-studio --headless source.webcam=true`, then pipe `key=value` lines to stdin.
+
+### Windows
+
+Download `camera-studio-windows` from a run of the `build` workflow: it is a normal installer
+(Windows 10/11, 64-bit). It is not code-signed, so SmartScreen warns before running it.
+
+- Virtual camera: the installer registers the Unity Capture DirectShow filter (MIT) as "Camera Studio".
+  Apps that only use Media Foundation (for example the Windows Camera app) do not list it.
+- Virtual microphone: install VB-Audio Cable, then pick "CABLE Output" in the other app.
+- USB phone: needs Google's platform-tools (adb) on PATH or in the Android SDK folder.
+- DSLR: use an HDMI capture card or the maker's webcam tool, then turn on "Webcam".
+- The bundled GStreamer includes x264 (GPL); distributing the installer means following the GPL.
+
+## Connect a phone
+
+Get the APK from a run of the `build` workflow.
+Or open `android/` in Android Studio. Android 11 or newer.
+
+- Wi-Fi: "Pair a phone" on the computer, "Scan code" on the phone. Allow TCP 47800 in the firewall.
+- USB: enable USB debugging, plug in, then "Pair a phone"; confirm on the phone.
+
+## Sources
+
+- Webcam: any V4L2 device.
+- DSLR / mirrorless: USB (PTP) through gphoto2 live view; the camera must support it.
+  HDMI capture cards appear as a webcam.
+- Screen: X11, or Wayland through the desktop portal.
+
+## Streaming
+
+Put server URL and stream key in Settings > Stream, enable the destination in the Live tab, press "Go live".
+Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are stored in
+`~/.config/camera-studio/stream.json` (readable only by you).
+
+## Usage
+
+- Settings > General > Color theme: Graphite, Midnight, Forest, Violet, Rose, Amber, Light, Neon. The phone follows it.
+- Drag overlays on the preview to move them. Right-click a scene to delete it.
+- Layers of kind `camera` take `0` (first source) or `1` (second source).
+- Ctrl+R record, Ctrl+M mute.
+- With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
+  extension to show the tray icon; without it, turn this setting off.
+
+## Limits
+
+- Chat overlay reads Twitch only.
+- Web overlay is a Chromium screenshot every 3 seconds, so animations are not smooth.
+- Background effects use a small model (u2netp) on the CPU; the mask updates a few times a second on slow machines.
+- Compositing is on the CPU: 720p30 is the safe setting; 1080p/4K depend on the machine.
+- "Remove" background produces chroma green.
+- Stream Deck: keys 1-3 record / live / mute, then scenes. Needs a udev rule for USB access.
+- Pro licensing is off unless built with `CAMERA_STUDIO_LICENSE_KEY` (base64 ed25519 public key);
+  `CAMERA_STUDIO_BUY_URL` sets the upgrade page. There is no payment server.
+- Update check is off unless built with `CAMERA_STUDIO_REPO=owner/name`.
+
+## Models
+
+- `u2netp.onnx`: U-2-Net (Apache-2.0), from the rembg release files.
+- `face_detection_short_range.tflite`: MediaPipe (Apache-2.0).
+
+## Tests
+
+    cd desktop && export QMAKE=/usr/lib/qt6/bin/qmake && cargo test --release && cargo build --release && tests/e2e.sh
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `desktop/` | Rust engine and Qt Quick interface |
+| `android/` | Kotlin and Jetpack Compose phone app |
+| `.github/workflows/` | Builds for Android, Linux and Windows |
+
+## Author
+
+**Peter Hamilton**  
+357018517+EvolveWareSolution@users.noreply.github.com · [github.com/EvolveWareSolution](https://github.com/EvolveWareSolution)

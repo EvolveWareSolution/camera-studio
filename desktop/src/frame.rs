@@ -1,0 +1,168 @@
+//! RGBA frames and the few drawing primitives the compositor needs.
+use rayon::prelude::*;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Frame {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+}
+pub type Shared = Arc<Frame>;
+
+#[derive(Clone, Copy)]
+pub struct View {
+    /// Zoom factor (>= 1) and the point of the source to keep centred (0..1).
+    pub zoom: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub mirror: bool,
+    pub rotate: u16,
+    /// Cover (crop) instead of letterboxing.
+    pub cover: bool,
+}
+impl Default for View {
+    fn default() -> Self {
+        View { zoom: 1.0, cx: 0.5, cy: 0.5, mirror: false, rotate: 0, cover: true }
+    }
+}
+
+impl Frame {
+    pub fn new(w: usize, h: usize, rgba: [u8; 4]) -> Self {
+        Frame { w, h, data: rgba.repeat(w * h) }
+    }
+    #[inline]
+    pub fn px(&self, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * self.w + x) * 4;
+        self.data[i..i + 4].try_into().unwrap()
+    }
+    #[inline]
+    pub fn sample(&self, fx: f32, fy: f32) -> [u8; 4] {
+        let x = fx.clamp(0.0, (self.w - 1) as f32);
+        let y = fy.clamp(0.0, (self.h - 1) as f32);
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (ax, ay) = (((x - x0 as f32) * 256.0) as u32, ((y - y0 as f32) * 256.0) as u32);
+        let (a, b, c, d) = (self.px(x0, y0), self.px(x1, y0), self.px(x0, y1), self.px(x1, y1));
+        std::array::from_fn(|i| {
+            let top = a[i] as u32 * (256 - ax) + b[i] as u32 * ax;
+            let bot = c[i] as u32 * (256 - ax) + d[i] as u32 * ax;
+            ((top * (256 - ay) + bot * ay) >> 16) as u8
+        })
+    }
+
+    /// Draw `src` into the rectangle (pixels) with alpha blending.
+    pub fn draw(&mut self, src: &Frame, rect: [i32; 4], view: View, opacity: f32) {
+        let [rx, ry, rw, rh] = rect;
+        if rw <= 0 || rh <= 0 || src.w == 0 || src.h == 0 {
+            return;
+        }
+        let turned = view.rotate % 180 != 0;
+        let (sw, sh) = if turned { (src.h as f32, src.w as f32) } else { (src.w as f32, src.h as f32) };
+        let (kx, ky) = (rw as f32 / sw, rh as f32 / sh);
+        let k = if view.cover { kx.max(ky) } else { kx.min(ky) } * view.zoom.max(1.0);
+        // Visible size in rotated-source pixels, and its centre clamped inside the source.
+        let (vw, vh) = (rw as f32 / k, rh as f32 / k);
+        let clamp = |c: f32, v: f32, s: f32| if v >= s { s / 2.0 } else { (c * s).clamp(v / 2.0, s - v / 2.0) };
+        let (cx, cy) = (clamp(view.cx, vw, sw), clamp(view.cy, vh, sh));
+        let w = self.w;
+        let op = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
+        self.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+            let dy = y as i32 - ry;
+            if dy < 0 || dy >= rh {
+                return;
+            }
+            for x in rx.max(0)..(rx + rw).min(w as i32) {
+                let mut dx = (x - rx) as f32 + 0.5;
+                if view.mirror {
+                    dx = rw as f32 - dx;
+                }
+                let u = cx + (dx - rw as f32 / 2.0) / k;
+                let v = cy + (dy as f32 + 0.5 - rh as f32 / 2.0) / k;
+                if u < 0.0 || v < 0.0 || u >= sw || v >= sh {
+                    continue;
+                }
+                let (mut a, mut b) = match view.rotate % 360 {
+                    90 => (v, sw - u),
+                    180 => (sw - u, sh - v),
+                    270 => (sh - v, u),
+                    _ => (u, v),
+                };
+                a -= 0.5;
+                b -= 0.5;
+                blend(&mut row[x as usize * 4..x as usize * 4 + 4], src.sample(a, b), op);
+            }
+        });
+    }
+
+    pub fn fill(&mut self, rect: [i32; 4], rgba: [u8; 4]) {
+        let [rx, ry, rw, rh] = rect;
+        for y in ry.max(0)..(ry + rh).min(self.h as i32) {
+            for x in rx.max(0)..(rx + rw).min(self.w as i32) {
+                let i = (y as usize * self.w + x as usize) * 4;
+                blend(&mut self.data[i..i + 4], rgba, 255);
+            }
+        }
+    }
+
+    /// Fast box-filter blur of a downscaled copy, scaled back up.
+    pub fn blurred(&self, radius: usize) -> Frame {
+        let (w, h) = ((self.w / 4).max(1), (self.h / 4).max(1));
+        let mut small = Frame::new(w, h, [0, 0, 0, 255]);
+        small.draw(self, [0, 0, w as i32, h as i32], View::default(), 1.0);
+        let r = radius.max(1) as i32;
+        for pass in 0..2 {
+            let src = small.data.clone();
+            small.data.par_chunks_mut(4).enumerate().for_each(|(i, px)| {
+                let (x, y) = ((i % w) as i32, (i / w) as i32);
+                let mut sum = [0u32; 3];
+                for d in -r..=r {
+                    let (sx, sy) = if pass == 0 { ((x + d).clamp(0, w as i32 - 1), y) } else { (x, (y + d).clamp(0, h as i32 - 1)) };
+                    let j = (sy as usize * w + sx as usize) * 4;
+                    for c in 0..3 {
+                        sum[c] += src[j + c] as u32;
+                    }
+                }
+                for c in 0..3 {
+                    px[c] = (sum[c] / (2 * r as u32 + 1)) as u8;
+                }
+            });
+        }
+        let mut out = Frame::new(self.w, self.h, [0, 0, 0, 255]);
+        out.draw(&small, [0, 0, self.w as i32, self.h as i32], View::default(), 1.0);
+        out
+    }
+}
+
+#[inline]
+pub fn blend(dst: &mut [u8], src: [u8; 4], opacity: u32) {
+    let a = src[3] as u32 * opacity / 255;
+    if a == 255 {
+        dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+    } else if a > 0 {
+        for c in 0..3 {
+            dst[c] = ((src[c] as u32 * a + dst[c] as u32 * (255 - a)) / 255) as u8;
+        }
+        dst[3] = 255;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn two_tone() -> Frame {
+        let mut f = Frame::new(4, 2, [255, 0, 0, 255]);
+        f.fill([2, 0, 2, 2], [0, 0, 255, 255]);
+        f
+    }
+    #[test]
+    fn mirror_and_rotate() {
+        let mut d = Frame::new(4, 2, [0; 4]);
+        d.draw(&two_tone(), [0, 0, 4, 2], View { mirror: true, ..View::default() }, 1.0);
+        assert_eq!(d.px(0, 0), [0, 0, 255, 255]);
+        let mut r = Frame::new(2, 4, [0; 4]);
+        r.draw(&two_tone(), [0, 0, 2, 4], View { rotate: 90, ..View::default() }, 1.0);
+        assert_eq!(r.px(0, 0), [255, 0, 0, 255]);
+        assert_eq!(r.px(0, 3), [0, 0, 255, 255]);
+    }
+}
