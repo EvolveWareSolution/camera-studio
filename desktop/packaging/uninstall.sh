@@ -34,7 +34,7 @@ if command -v pactl >/dev/null; then
     while read -r id; do pactl unload-module "$id" || true; done
 fi
 
-rm -f "$HOME/.local/bin/camera-studio" "$share/applications/camera-studio.desktop" "$config/autostart/camera-studio.desktop"
+rm -f "$share/icons/hicolor/scalable/apps/camera-studio.svg" "$HOME/.local/bin/camera-studio" "$share/applications/camera-studio.desktop" "$config/autostart/camera-studio.desktop"
 rm -rf "$share/camera-studio"
 [ "$keep" = 1 ] || rm -rf "$config/camera-studio"
 

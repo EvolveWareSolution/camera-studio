@@ -8,7 +8,8 @@ bin="${CARGO_TARGET_DIR:-$desktop/target}/release/camera-studio"
 
 install -Dm755 "$bin" "$d/usr/bin/camera-studio"
 install -Dm644 -t "$d/usr/share/camera-studio/models" "$desktop"/models/*
-install -Dm644 "$desktop/packaging/icon.png" "$d/usr/share/icons/hicolor/64x64/apps/camera-studio.png"
+install -Dm644 "$desktop/packaging/icon.png" "$d/usr/share/icons/hicolor/512x512/apps/camera-studio.png"
+install -Dm644 "$desktop/packaging/icon.svg" "$d/usr/share/icons/hicolor/scalable/apps/camera-studio.svg"
 install -Dm644 "$desktop/packaging/linux/camera-studio.desktop" "$d/usr/share/applications/camera-studio.desktop"
 install -Dm644 "$desktop/../LICENSE" "$d/usr/share/licenses/camera-studio/LICENSE"
 install -Dm644 "$desktop/../LICENSE" "$d/usr/share/doc/camera-studio/copyright"

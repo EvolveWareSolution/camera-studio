@@ -178,12 +178,13 @@ share="$HOME/.local/share"
 install -Dm755 target/release/camera-studio "$HOME/.local/bin/camera-studio"
 install -Dm644 -t "$share/camera-studio/models" models/*
 mkdir -p "$share/applications"
+install -Dm644 packaging/icon.svg "$share/icons/hicolor/scalable/apps/camera-studio.svg"
 cat > "$share/applications/camera-studio.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Camera Studio
 Exec="$HOME/.local/bin/camera-studio"
-Icon=camera-web
+Icon=camera-studio
 Categories=AudioVideo;
 DESKTOP
 # Phones on the local network connect to TCP 47800.

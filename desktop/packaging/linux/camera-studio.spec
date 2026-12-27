@@ -29,6 +29,7 @@ Scenes, effects, recording, streaming and a virtual camera.
 %license /usr/share/licenses/camera-studio/LICENSE
 %doc /usr/share/doc/camera-studio/copyright
 /usr/share/applications/camera-studio.desktop
-/usr/share/icons/hicolor/64x64/apps/camera-studio.png
+/usr/share/icons/hicolor/512x512/apps/camera-studio.png
+/usr/share/icons/hicolor/scalable/apps/camera-studio.svg
 /usr/lib/modules-load.d/camera-studio.conf
 /usr/lib/modprobe.d/camera-studio.conf

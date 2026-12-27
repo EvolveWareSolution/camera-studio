@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="desktop/packaging/icon.png" width="96" alt="Camera Studio icon">
+<img src="desktop/packaging/icon.svg" width="96" alt="Camera Studio icon">
 
 # Camera Studio
 
