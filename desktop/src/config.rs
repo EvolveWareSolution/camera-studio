@@ -44,7 +44,7 @@ fn defaults() -> Map<String, Value> {
         "stream.bitrate": "6000 kbps",
         "devices.autoconnect": true, "devices.streamdeck": false,
         "phone.light": false, "phone.stabilization": true, "phone.grid": false, "phone.dual": false,
-        "phone.screen": false, "phone.awake": true, "license.key": ""
+        "phone.screen": false, "phone.awake": true
     });
     v.as_object().unwrap().clone()
 }
@@ -55,6 +55,11 @@ impl Config {
         let mut map = defaults();
         if let Ok(Value::Object(saved)) = std::fs::read_to_string(&path).map(|s| serde_json::from_str(&s).unwrap_or_default()) {
             map.extend(saved.into_iter().filter(|(k, _)| !VOLATILE.contains(&k.as_str())));
+        }
+        // Settings written by older builds.
+        map.remove("license.key");
+        if let Some(Value::String(r)) = map.get_mut("video.resolution") {
+            *r = r.trim_end_matches(" (Pro)").to_string();
         }
         Config { map: Mutex::new(map), path }
     }

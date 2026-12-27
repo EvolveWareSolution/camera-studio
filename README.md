@@ -63,7 +63,7 @@ distribution. With the other packages, reboot once so the virtual camera is load
 
 ### Linux
 
-Needs Rust 1.85 or newer ([rustup.rs](https://rustup.rs)).
+Needs Rust 1.85 or newer; the install script installs it with [rustup](https://rustup.rs) if it is missing.
 
 ```sh
 git clone https://github.com/EvolveWareSolution/camera-studio.git
@@ -134,8 +134,6 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
 - Compositing is on the CPU: 720p30 is the safe setting; 1080p/4K depend on the machine.
 - "Remove" background produces chroma green.
 - Stream Deck: keys 1-3 record / live / mute, then scenes. Needs a udev rule for USB access.
-- Pro licensing is off unless built with `CAMERA_STUDIO_LICENSE_KEY` (base64 ed25519 public key);
-  `CAMERA_STUDIO_BUY_URL` sets the upgrade page. There is no payment server.
 - Update check is off unless built with `CAMERA_STUDIO_REPO=owner/name`.
 
 ## Models

@@ -92,10 +92,9 @@ struct Engine {
 }
 
 fn size_of(cfg: &Config) -> (usize, usize) {
-    let pro = services::is_pro(&cfg.text("license.key"));
     match cfg.text("video.resolution").split(' ').next() {
-        Some("1080p") if pro => (1920, 1080),
-        Some("4K") if pro => (3840, 2160),
+        Some("1080p") => (1920, 1080),
+        Some("4K") => (3840, 2160),
         _ => (1280, 720),
     }
 }

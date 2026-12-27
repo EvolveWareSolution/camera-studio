@@ -252,12 +252,11 @@ Dock { text: win.live ? "End stream" : "Go live"; path: "M12 11v2M8 8a6 6 0 0 0 
         id: settings
         parent: win.contentItem; anchors.centerIn: parent; width: 640; height: 560; modal: true; padding: 20
         background: Panel { border.color: Theme.raised }
-        property var plan: ({ enforced: false, pro: true })
-        onAboutToShow: { plan = win.call("planInfo"); destination.load() }
+        onAboutToShow: destination.load()
         ColumnLayout {
             anchors.fill: parent; spacing: 12
             LayoutMirroring.enabled: Theme.rtl; LayoutMirroring.childrenInherit: true
-            Tabs { id: st; names: ["General", "Video", "Recording", "Stream", "Devices", "Plan"] }
+            Tabs { id: st; names: ["General", "Video", "Recording", "Stream", "Devices"] }
             StackLayout {
                 currentIndex: st.current
                 Page {
@@ -269,7 +268,7 @@ Dock { text: win.live ? "End stream" : "Go live"; path: "M12 11v2M8 8a6 6 0 0 0 
                     Wide { text: "Quit"; onClicked: win.call("quit") }
                 }
                 Page {
-                    Pick { label: "Resolution"; key: "video.resolution"; model: ["720p", "1080p (Pro)", "4K (Pro)"] }
+                    Pick { label: "Resolution"; key: "video.resolution"; model: ["720p", "1080p", "4K"] }
                     Pick { label: "Frame rate"; key: "video.fps"; model: ["30 fps", "24 fps", "60 fps"] }
                     Pick { label: "Codec"; key: "video.codec"; model: ["H.264", "HEVC"] }
                     Tgl { text: "Hardware encoding"; key: "video.hardware" }
@@ -301,13 +300,6 @@ Dock { text: win.live ? "End stream" : "Go live"; path: "M12 11v2M8 8a6 6 0 0 0 
                     Tgl { text: "Elgato Stream Deck"; key: "devices.streamdeck" }
                     Wide { text: "Forget paired phones"; onClicked: win.call("forgetPhones") }
                     Wide { text: "Reinstall virtual camera"; onClicked: win.call("installCamera") }
-                }
-                Page {
-                    Title { label: settings.plan.pro ? "Pro" : "Free plan" }
-                    Note { text: Theme.tr(settings.plan.enforced ? "Pro adds resolutions up to 4K and priority support." : "All features are unlocked in this build.") }
-                    Field { visible: settings.plan.enforced; placeholderText: Theme.tr("Licence key"); text: Theme.s["license.key"] || ""
-                        onEditingFinished: { win.set("license.key", text); settings.plan = win.call("planInfo") } }
-                    Wide { text: "Upgrade to Pro"; visible: settings.plan.enforced && !settings.plan.pro; onClicked: win.call("upgrade") }
                 }
             }
             Btn { text: "Done"; Layout.alignment: Qt.AlignRight; onClicked: settings.close() }

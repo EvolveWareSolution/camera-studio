@@ -184,7 +184,7 @@ private fun CameraScreen(onDisconnect: () -> Unit, onShareScreen: (Boolean) -> U
             // The connection type follows the address in the pairing code, so it is only shown.
             Text(tr("Connection") + ": " + tr(Session.text("connection").ifEmpty { "Wi-Fi" }), color = Muted)
             Pick(tr("Lens"), "image.lens", listOf("Main 1×", "Ultra wide 0.5×", "Telephoto 3×", "Front"))
-            Pick(tr("Resolution"), "video.resolution", listOf("720p", "1080p (Pro)", "4K (Pro)"))
+            Pick(tr("Resolution"), "video.resolution", listOf("720p", "1080p", "4K"))
             Pick(tr("Frame rate"), "video.fps", listOf("30 fps", "24 fps", "60 fps"))
             Pick(tr("Microphone"), "phone.mic", listOf("Phone", "USB", "Bluetooth"))
             Level(tr("Exposure"), "image.exposure", -2f..2f, 0f)

@@ -3,7 +3,6 @@ use crate::config::load_json;
 use crate::engine::{self, App};
 use crate::platform::open;
 use crate::scene::Layer;
-use crate::services;
 use cpp::cpp;
 use qmetaobject::prelude::*;
 use serde_json::{json, Value};
@@ -133,9 +132,6 @@ impl Backend {
         }
         match key.as_str() {
             "image.preset" => app.cfg.apply_preset(value.as_str().unwrap_or("Default")),
-            "video.resolution" if value.as_str().is_some_and(|v| v.contains("Pro")) && !services::is_pro(&app.cfg.text("license.key")) => {
-                app.notice("This resolution needs Pro");
-            }
             _ => app.cfg.set(&key, value),
         }
         self.refresh();
@@ -260,14 +256,6 @@ impl Backend {
                     Err(e) => app.notice(format!("{e:#}")),
                 });
             }
-            "planInfo" => {
-                let key = app.cfg.text("license.key");
-                out = json!({"enforced": option_env!("CAMERA_STUDIO_LICENSE_KEY").is_some(), "pro": services::is_pro(&key)});
-            }
-            "upgrade" => match option_env!("CAMERA_STUDIO_BUY_URL") {
-                Some(u) => open(u),
-                None => app.notice("No store address was set in this build"),
-            },
             "quit" => app.quit.store(true, Ordering::Relaxed),
             other => eprintln!("unknown call {other}"),
         }

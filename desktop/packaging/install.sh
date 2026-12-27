@@ -15,9 +15,6 @@ if [ "$check" = 0 ]; then
   [ "$(id -u)" -ne 0 ] || die "run this as your normal user, not with sudo; it asks for the password when needed."
   [ ! -e /run/ostree-booted ] || die "immutable (ostree) systems are not supported; use a distrobox/toolbox or a regular system."
 
-  # Fail before changing the system if Rust is missing.
-  command -v cargo >/dev/null || [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
-  command -v cargo >/dev/null || die "install Rust first: https://rustup.rs"
 fi
 
 OS_RELEASE="${OS_RELEASE:-/etc/os-release}"
@@ -143,6 +140,25 @@ done
 # Fedora / RHEL: build the kernel module now instead of at the next boot.
 if [ "$family" = rpm ] && command -v akmods >/dev/null; then sudo akmods --force || true; fi
 
+# Rust 1.85 or newer is needed; many distributions ship an older one.
+rust_ok() {
+  local v major minor
+  v="$(cargo --version 2>/dev/null | awk '{print $2}')" || return 1
+  IFS=. read -r major minor _ <<<"$v"
+  [ -n "${minor:-}" ] && { [ "$major" -gt 1 ] || [ "$minor" -ge 85 ]; }
+}
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! rust_ok; then
+  echo "Installing Rust with rustup."
+  if command -v rustup >/dev/null; then
+    rustup default stable && rustup update stable
+  else
+    command -v curl >/dev/null || "${install[@]}" curl
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+  fi
+  rust_ok || die "Rust 1.85 or newer is still not available; see https://rustup.rs"
+fi
+
 if [ -z "${QMAKE:-}" ]; then
   for q in /usr/lib/qt6/bin/qmake /usr/lib64/qt6/bin/qmake /usr/bin/qmake6 /usr/bin/qmake-qt6; do
     [ -x "$q" ] && { QMAKE=$q; break; }
@@ -170,4 +186,10 @@ Exec="$HOME/.local/bin/camera-studio"
 Icon=camera-web
 Categories=AudioVideo;
 DESKTOP
+# Phones on the local network connect to TCP 47800.
+if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state >/dev/null 2>&1; then
+  warn "firewalld is on. For Wi-Fi phones: sudo firewall-cmd --permanent --add-port=47800/tcp && sudo firewall-cmd --reload"
+elif command -v ufw >/dev/null && [[ $(sudo ufw status) == "Status: active"* ]]; then
+  warn "ufw is on. For Wi-Fi phones: sudo ufw allow 47800/tcp"
+fi
 echo "Installed. Run: camera-studio"
