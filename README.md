@@ -126,6 +126,78 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
 - With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
   extension to show the tray icon; without it, turn this setting off.
 
+## Troubleshooting
+
+### "could not load v4l2loopback"
+
+The virtual camera needs the v4l2loopback kernel module. **Reinstall virtual camera** in Settings only loads it; it
+does not install anything.
+
+**1. Install the module**
+
+| Distribution | Commands |
+|---|---|
+| Fedora (RPM Fusion) | `sudo dnf install akmod-v4l2loopback v4l2loopback kernel-devel-$(uname -r)`, then `sudo akmods --force` |
+| Debian, Ubuntu | `sudo apt install v4l2loopback-dkms linux-headers-$(uname -r)` |
+| Arch | `sudo pacman -S v4l2loopback-dkms` and the headers of your kernel (`linux-headers`, `linux-lts-headers`, ...) |
+
+On Fedora, enable RPM Fusion first:
+
+```sh
+sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+```
+
+**2. Load it**
+
+```sh
+sudo modprobe v4l2loopback video_nr=10 card_label="Camera Studio" exclusive_caps=1
+```
+
+If this reports `Key was rejected by service`, Secure Boot is on and the module is not signed with an enrolled key.
+The steps below are for Fedora.
+
+**3a. Sign with a new key**
+
+```sh
+sudo dnf install kmodtool akmods mokutil openssl
+sudo kmodgenca -a
+sudo mokutil --import /etc/pki/akmods/certs/public_key.der   # choose a one-time password
+sudo reboot
+```
+
+On the blue MOK screen (press a key when it appears) choose **Enroll MOK > Continue > Yes**, type the password
+(nothing is shown while typing), then **Reboot**. Then run:
+
+```sh
+sudo akmods --force --rebuild --akmod v4l2loopback
+```
+
+and load the module (step 2).
+
+**3b. Or use a key you already enrolled**
+
+For example the DKMS key that signs your NVIDIA modules. Do not run `kmodgenca` in this case. Its default location is
+`/var/lib/dkms/`; a custom one is set in `/etc/dkms/framework.conf` (`mok_signing_key`, `mok_certificate`).
+
+```sh
+mokutil --test-key /var/lib/dkms/mok.pub      # should say it is already enrolled
+ls -l /etc/pki/akmods/certs /etc/pki/akmods/private   # note the current links, to undo this later
+
+sudo install -o root -g akmods -m 640 /var/lib/dkms/mok.pub /etc/pki/akmods/certs/dkms.der
+sudo install -o root -g akmods -m 640 /var/lib/dkms/mok.key /etc/pki/akmods/private/dkms.priv
+sudo ln -sfn /etc/pki/akmods/certs/dkms.der /etc/pki/akmods/certs/public_key.der
+sudo ln -sfn /etc/pki/akmods/private/dkms.priv /etc/pki/akmods/private/private_key.priv
+sudo akmods --force --rebuild --akmod v4l2loopback
+```
+
+Then load the module (step 2). The private key must not have a passphrase, or automatic signing fails.
+
+- Other enrolled keys and DKMS modules are not affected.
+- From now on akmods signs all of its modules with this key, including later rebuilds after kernel updates.
+- `mokutil --list-enrolled | grep Subject:` lists the enrolled keys.
+
+**Still not loading?** Include the output of `sudo modprobe v4l2loopback` and `sudo dmesg | tail -20` in an issue.
+
 ## Limits
 
 - Chat overlay reads Twitch only.
