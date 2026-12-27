@@ -84,7 +84,7 @@ fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
 pub fn decoder(hevc: bool, latest: Latest) -> Result<(Pipe, gst_app::AppSrc)> {
     let (caps, parse, dec) = if hevc { ("video/x-h265", "h265parse", "avdec_h265") } else { ("video/x-h264", "h264parse", "avdec_h264") };
     let pipe = Pipe::launch(&format!(
-        "appsrc name=in is-live=true format=time do-timestamp=true caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {dec} max-threads=2 ! {RGBA_SINK}"
+        "appsrc name=in is-live=true format=time do-timestamp=true max-buffers=15 max-bytes=0 leaky-type=downstream caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {dec} max-threads=2 ! {RGBA_SINK}"
     ))?;
     collect(&pipe, latest)?;
     let src = pipe.src("in")?;

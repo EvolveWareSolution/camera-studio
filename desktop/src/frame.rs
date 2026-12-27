@@ -67,6 +67,37 @@ impl Frame {
         let (cx, cy) = (clamp(view.cx, vw, sw), clamp(view.cy, vh, sh));
         let w = self.w;
         let op = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
+        // Unscaled, pixel-aligned drawing (the usual case for camera frames) needs no resampling.
+        let (ox, oy) = (cx - rw as f32 / 2.0, cy - rh as f32 / 2.0);
+        if k == 1.0 && ox.fract() == 0.0 && oy.fract() == 0.0 && view.rotate == 0 && !view.mirror && op == 255 {
+            let (ox, oy) = (ox as i32, oy as i32);
+            let x0 = rx.max(0).max(rx - ox);
+            let x1 = (rx + rw).min(w as i32).min(rx - ox + src.w as i32);
+            if x0 >= x1 {
+                return;
+            }
+            let len = (x1 - x0) as usize * 4;
+            self.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                let dy = y as i32 - ry;
+                let sy = dy + oy;
+                if dy < 0 || dy >= rh || sy < 0 || sy >= src.h as i32 {
+                    return;
+                }
+                let from = (sy as usize * src.w + (x0 - rx + ox) as usize) * 4;
+                let from = &src.data[from..from + len];
+                let to = &mut row[x0 as usize * 4..x0 as usize * 4 + len];
+                if from.chunks_exact(4).fold(255, |a, p| a & p[3]) == 255 {
+                    to.copy_from_slice(from);
+                } else {
+                    for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+                        blend(d, [s[0], s[1], s[2], s[3]], 255);
+                    }
+                }
+            });
+            return;
+        }
+        // At scale 1 every pixel centre lands on a source pixel, so bilinear weights are zero.
+        let exact = k == 1.0 && ox.fract() == 0.0 && oy.fract() == 0.0;
         self.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
             let dy = y as i32 - ry;
             if dy < 0 || dy >= rh {
@@ -90,7 +121,8 @@ impl Frame {
                 };
                 a -= 0.5;
                 b -= 0.5;
-                blend(&mut row[x as usize * 4..x as usize * 4 + 4], src.sample(a, b), op);
+                let pixel = if exact { src.px((a.max(0.0) as usize).min(src.w - 1), (b.max(0.0) as usize).min(src.h - 1)) } else { src.sample(a, b) };
+                blend(&mut row[x as usize * 4..x as usize * 4 + 4], pixel, op);
             }
         });
     }
@@ -164,5 +196,18 @@ mod tests {
         r.draw(&two_tone(), [0, 0, 2, 4], View { rotate: 90, ..View::default() }, 1.0);
         assert_eq!(r.px(0, 0), [255, 0, 0, 255]);
         assert_eq!(r.px(0, 3), [0, 0, 255, 255]);
+    }
+    #[test]
+    fn unscaled_copy() {
+        let mut d = Frame::new(6, 4, [0, 0, 0, 255]);
+        d.draw(&two_tone(), [1, 1, 4, 2], View::default(), 1.0);
+        assert_eq!(d.px(0, 1), [0, 0, 0, 255]);
+        assert_eq!(d.px(1, 1), [255, 0, 0, 255]);
+        assert_eq!(d.px(4, 2), [0, 0, 255, 255]);
+        assert_eq!(d.px(5, 2), [0, 0, 0, 255]);
+        // Partly outside the canvas, with transparency.
+        let mut c = Frame::new(4, 2, [10, 10, 10, 255]);
+        c.draw(&Frame::new(4, 2, [0, 0, 0, 0]), [-2, 0, 4, 2], View::default(), 1.0);
+        assert_eq!(c.px(0, 0), [10, 10, 10, 255]);
     }
 }

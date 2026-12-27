@@ -127,7 +127,8 @@ class Link(
     fun video(stream: Int, hevc: Boolean, rotation: Int, keyFrame: Boolean, data: ByteArray) {
         if (!connected) return
         // A slow network must not build up delay: drop until the next key frame.
-        if (queue.size > 60) {
+        // Keep at most about 0.2 s of video waiting.
+        if (queue.count { it.kind == 2 } > 6) {
             queue.removeIf { it.kind == 2 }
             needsKeyFrame = true
         }
