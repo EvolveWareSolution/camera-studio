@@ -102,7 +102,7 @@ class StreamService : Service() {
             encoderConfig = config
             cam.setTargets(emptyList())
             encoder?.release()
-            encoder = runCatching { VideoEncoder(l, 0, w, h, fps, hevc) { rotation(cam, Session.text("image.lens") == "Front") } }.getOrNull()
+            encoder = openEncoder(l, cam, w, h, fps, hevc)
         }
         val settings = CameraSettings(
             lens = Session.text("image.lens").ifEmpty { "Main 1×" },
@@ -125,6 +125,19 @@ class StreamService : Service() {
         mic?.start(Session.text("phone.mic").ifEmpty { "Phone" })
     }
 
+    /** The requested format, or the closest smaller one this phone can encode. */
+    private fun openEncoder(l: Link, cam: CameraStreamer, w: Int, h: Int, fps: Int, hevc: Boolean): VideoEncoder? {
+        val choices = listOf(Triple(w, h, fps), Triple(w, h, 30), Triple(1920, 1080, 30), Triple(1280, 720, 30))
+        for ((width, height, rate) in choices.filter { it.first <= w }.distinct()) {
+            try {
+                return VideoEncoder(l, 0, width, height, rate, hevc) { rotation(cam, Session.text("image.lens") == "Front") }
+            } catch (e: Exception) {
+                android.util.Log.e("CameraStudio", "encoder ${width}x$height $rate fps", e)
+            }
+        }
+        return null
+    }
+
     private var encoderConfig = ""
     private var currentTargets: List<Surface> = emptyList()
 
@@ -133,7 +146,11 @@ class StreamService : Service() {
         val dual = Session.flag("phone.dual") && projection == null && !settings.front && cam.supportsDual()
         if (dual && second == null) {
             val extra = CameraStreamer(this)
-            val enc = VideoEncoder(l, 1, 1280, 720, 30, hevc) { rotation(extra, true) }
+            val enc = runCatching { VideoEncoder(l, 1, 1280, 720, 30, hevc) { rotation(extra, true) } }.getOrElse {
+                // No encoder left for a second picture, common while the first one runs at 4K.
+                extra.release()
+                return
+            }
             extra.update(CameraSettings(lens = "Front"))
             extra.setTargets(listOf(enc.surface))
             second = extra
