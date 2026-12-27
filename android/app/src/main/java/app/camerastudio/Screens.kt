@@ -190,7 +190,7 @@ private fun CameraScreen(onDisconnect: () -> Unit, onShareScreen: (Boolean) -> U
             Level(tr("Exposure"), "image.exposure", -2f..2f, 0f)
             Level(tr("Focus"), "image.focus", 0f..1f, 0.5f) { set("image.autoFocus", false) }
             Level(tr("White balance"), "image.whiteBalance", -5f..5f, 0f)
-            Toggle(tr("Stabilization"), Session.flag("phone.stabilization", true)) { set("phone.stabilization", it) }
+            Toggle(tr("Stabilization"), Session.flag("phone.stabilization", false)) { set("phone.stabilization", it) }
             Toggle(tr("Grid lines"), Session.flag("phone.grid")) { set("phone.grid", it) }
             Toggle(tr("Front and rear together"), Session.flag("phone.dual")) { set("phone.dual", it) }
             Toggle(tr("Share phone screen"), Session.flag("phone.screen")) { onShareScreen(it) }

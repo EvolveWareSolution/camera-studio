@@ -111,7 +111,7 @@ class StreamService : Service() {
             focus = Session.number("image.focus", 0.5f),
             exposure = Session.number("image.exposure", 0f),
             torch = Session.flag("phone.light"),
-            stabilization = Session.flag("phone.stabilization", true),
+            stabilization = Session.flag("phone.stabilization", false),
             fps = fps,
         )
         cam.update(settings)

@@ -21,7 +21,7 @@ data class CameraSettings(
     val focus: Float = 0.5f,
     val exposure: Float = 0f,
     val torch: Boolean = false,
-    val stabilization: Boolean = true,
+    val stabilization: Boolean = false,
     val fps: Int = 30,
 ) {
     val front get() = lens == "Front"

@@ -43,7 +43,7 @@ fn defaults() -> Map<String, Value> {
         "rec.format": "MP4", "rec.quality": "High", "rec.folder": home().join("Videos/Camera Studio"),
         "stream.bitrate": "6000 kbps",
         "devices.autoconnect": true, "devices.streamdeck": false,
-        "phone.light": false, "phone.stabilization": true, "phone.grid": false, "phone.dual": false,
+        "phone.light": false, "phone.stabilization": false, "phone.grid": false, "phone.dual": false,
         "phone.screen": false, "phone.awake": true
     });
     v.as_object().unwrap().clone()
