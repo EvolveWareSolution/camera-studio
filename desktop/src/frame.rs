@@ -190,6 +190,24 @@ impl Frame {
     }
 }
 
+impl Frame {
+    /// YUY2 for the Linux virtual camera: BT.709, limited range. The width must be even.
+    pub fn yuy2(&self) -> Vec<u8> {
+        let mut out = vec![0; self.w * self.h * 2];
+        out.par_chunks_mut(self.w * 2).zip(self.data.par_chunks(self.w * 4)).for_each(|(to, from)| {
+            for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(8)) {
+                let luma = |p: &[u8]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0;
+                let (a, b) = (luma(&s[..4]), luma(&s[4..]));
+                let y = (a + b) / 2.0;
+                let (red, blue) = ((s[0] as f32 + s[4] as f32) / 510.0, (s[2] as f32 + s[6] as f32) / 510.0);
+                let byte = |v: f32| (v + 0.5) as u8;
+                d.copy_from_slice(&[byte(16.0 + 219.0 * a), byte(128.0 + 224.0 * (blue - y) / 1.8556), byte(16.0 + 219.0 * b), byte(128.0 + 224.0 * (red - y) / 1.5748)]);
+            }
+        });
+        out
+    }
+}
+
 #[inline]
 pub fn blend(dst: &mut [u8], src: [u8; 4], opacity: u32) {
     let a = src[3] as u32 * opacity / 255;

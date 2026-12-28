@@ -700,10 +700,13 @@ impl Engine {
                 ops.push(Op::Draw { src: old.clone(), rect: full, view: View::default(), opacity: 1.0 - t });
             }
         }
-        self.canvas = Arc::new(self.painter.paint(w, h, &ops, cpu_only));
+        // The Linux virtual camera wants YUY2; the painter converts while the picture is still on the GPU.
+        let yuy2 = cfg!(not(windows)) && self.vcam.is_some();
+        let (canvas, yuv) = self.painter.paint_with(w, h, &ops, cpu_only, yuy2);
+        self.canvas = Arc::new(canvas);
 
         if let Some(v) = &mut self.vcam {
-            v.send(&self.canvas);
+            v.send(&self.canvas, yuv);
         }
         let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
             let (pw, ph) = portrait_size(w, h);

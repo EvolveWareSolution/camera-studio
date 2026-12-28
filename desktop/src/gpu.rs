@@ -46,6 +46,28 @@ struct P {
 }
 "#;
 
+/// Two pixels of the canvas become one texel holding Y0 U Y1 V, as `Frame::yuy2` does.
+const YUY2: &str = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let c = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(c * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let at = vec2i(i32(pos.x) * 2, i32(pos.y));
+    let p = textureLoad(tex, at, 0).rgb;
+    let q = textureLoad(tex, at + vec2i(1, 0), 0).rgb;
+    let k = vec3f(0.2126, 0.7152, 0.0722);
+    let a = dot(p, k);
+    let b = dot(q, k);
+    let y = (a + b) / 2.0;
+    let m = (p + q) / 2.0;
+    return vec4f(16.0 + 219.0 * a, 128.0 + 224.0 * (m.b - y) / 1.8556, 16.0 + 219.0 * b, 128.0 + 224.0 * (m.r - y) / 1.5748) / 255.0;
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Params {
@@ -64,6 +86,9 @@ pub fn bytes<T: Copy>(v: &[T]) -> &[u8] {
 struct Target {
     tex: wgpu::Texture,
     buffer: wgpu::Buffer,
+    /// The same picture as YUY2, and its readback buffer.
+    yuv: wgpu::Texture,
+    yuv_buffer: wgpu::Buffer,
     w: usize,
     h: usize,
 }
@@ -81,6 +106,7 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    yuy2: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     blank: wgpu::Texture,
     cache: Mutex<Cache>,
@@ -153,9 +179,21 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(YUY2.into()) });
+        let yuy2 = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[Some(FORMAT.into())], compilation_options: Default::default() }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let blank = texture(&device, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
-        Ok(Gpu { device, queue, pipeline, sampler, blank, cache: Default::default(), failed })
+        Ok(Gpu { device, queue, pipeline, yuy2, sampler, blank, cache: Default::default(), failed })
     }
 
     pub fn usable(&self) -> Result<()> {
@@ -266,6 +304,11 @@ impl Gpu {
 
     /// Paint `ops` over black and read the result back.
     pub fn paint(&self, w: usize, h: usize, ops: &[Op]) -> Result<Frame> {
+        Ok(self.paint_with(w, h, ops, false)?.0)
+    }
+
+    /// `paint`, optionally with the same picture as YUY2 (even widths only).
+    pub fn paint_with(&self, w: usize, h: usize, ops: &[Op], yuy2: bool) -> Result<(Frame, Option<Vec<u8>>)> {
         self.usable()?;
         if w == 0 || h == 0 {
             bail!("empty canvas");
@@ -290,14 +333,15 @@ impl Gpu {
             let limit = self.device.limits().max_texture_dimension_2d as usize;
             ensure!(w <= limit && h <= limit, "canvas too large for this GPU");
             cache.targets.truncate(3);
+            let readback = |size: usize| {
+                self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false })
+            };
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
             cache.targets.push(Target {
-                tex: texture(&self.device, w, h, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC),
-                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: (row_bytes(w) * h) as u64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
+                tex: texture(&self.device, w, h, usage | wgpu::TextureUsages::TEXTURE_BINDING),
+                buffer: readback(row_bytes(w) * h),
+                yuv: texture(&self.device, (w / 2).max(1), h, usage),
+                yuv_buffer: readback(row_bytes((w / 2).max(1)) * h),
                 w,
                 h,
             });
@@ -306,24 +350,55 @@ impl Gpu {
         let view = target.tex.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.render(&mut encoder, &view, &binds, true);
-        encoder.copy_texture_to_buffer(
-            target.tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &target.buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes(w) as u32), rows_per_image: None },
-            },
-            target.tex.size(),
-        );
+        let copy = |encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, buffer: &wgpu::Buffer| {
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes(tex.width() as usize) as u32), rows_per_image: None };
+            encoder.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout }, tex.size());
+        };
+        copy(&mut encoder, &target.tex, &target.buffer);
+        let yuy2 = yuy2 && w % 2 == 0;
+        if yuy2 {
+            self.pack_yuy2(&mut encoder, &view, &target.yuv);
+            copy(&mut encoder, &target.yuv, &target.yuv_buffer);
+        }
         let submitted = self.queue.submit([encoder.finish()]).context("nothing was submitted")?;
-        let data = self.read(&target.buffer, submitted)?;
-        let mut out = Vec::with_capacity(w * h * 4);
-        for row in data.chunks(row_bytes(w)) {
-            out.extend_from_slice(&row[..w * 4]);
+        let data = self.unpack(&target.buffer, submitted.clone(), w * 4, h)?;
+        let yuv = if yuy2 { Some(self.unpack(&target.yuv_buffer, submitted, w * 2, h)?) } else { None };
+        self.usable()?;
+        Ok((Frame { w, h, data }, yuv))
+    }
+
+    fn pack_yuy2(&self, encoder: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::Texture) {
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.yuy2.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(from) }],
+        });
+        let view = to.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.yuy2);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Read `rows` rows of `len` bytes, dropping the padding of the buffer.
+    fn unpack(&self, buffer: &wgpu::Buffer, submitted: wgpu::SubmissionIndex, len: usize, rows: usize) -> Result<Vec<u8>> {
+        let data = self.read(buffer, submitted)?;
+        let mut out = Vec::with_capacity(len * rows);
+        for row in data.chunks(row_bytes(len / 4)) {
+            out.extend_from_slice(&row[..len]);
         }
         drop(data);
-        target.buffer.unmap();
-        self.usable()?;
-        Ok(Frame { w, h, data: out })
+        buffer.unmap();
+        Ok(out)
     }
 
     /// Wait for `submitted` and map the buffer. The caller unmaps it.
@@ -382,6 +457,18 @@ pub mod tests {
         (d.iter().map(|&v| v as f32).sum::<f32>() / d.len() as f32, d.iter().filter(|&&v| v > 8).count() as f32 / d.len() as f32)
     }
 
+    #[test]
+    fn yuy2_matches_the_cpu() {
+        let Some(gpu) = gpu() else { return };
+        for (w, h) in [(640, 360), (406, 720)] {
+            let ops = [Op::Draw { src: picture(320, 180, 255), rect: [0, 0, w as i32, h as i32], view: View::default(), opacity: 1.0 }];
+            let (rgba, yuy2) = gpu.paint_with(w, h, &ops, true).unwrap();
+            let (want, got) = (rgba.yuy2(), yuy2.unwrap());
+            assert_eq!(want.len(), got.len());
+            let worst = want.iter().zip(&got).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 1, "{w}x{h}: {worst}");
+        }
+    }
     #[test]
     fn matches_the_cpu() {
         let Some(gpu) = gpu() else { return };
