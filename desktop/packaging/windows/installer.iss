@@ -3,7 +3,7 @@
 [Setup]
 AppId={{6E0C9B8A-52B1-4E55-9C2C-7C6B3F0A9D41}
 AppName={#Name}
-AppVersion=0.1.5
+AppVersion=0.1.8
 AppPublisher=Peter Hamilton
 AppPublisherURL=https://github.com/EvolveWareSolution
 AppSupportURL=https://github.com/EvolveWareSolution
