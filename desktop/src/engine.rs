@@ -419,7 +419,8 @@ impl Engine {
         let (fill, spot, ar) = (cfg.num("fx.fill"), cfg.flag("fx.spotlight"), cfg.text("fx.ar"));
         let want_mask = bg != "Original" || depth > 0.0;
         let want_face = framing || fill > 0.0 || spot || ar == "Glasses";
-        if self.tick % 2 == 0 {
+        // The copy is large, so make it only when an effect will look at it.
+        if self.tick % 2 == 0 && (want_mask || want_face) {
             self.analyzer.submit(Arc::new(pic.clone()), want_mask, want_face);
         }
         let analysis = self.analyzer.result.lock().unwrap().clone();

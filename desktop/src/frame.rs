@@ -27,6 +27,21 @@ impl Default for View {
     }
 }
 
+/// Two neighbouring source positions along one axis (byte offsets) and the weight of the second.
+#[derive(Clone, Copy)]
+struct Tap {
+    near: usize,
+    far: usize,
+    weight: u32,
+}
+impl Tap {
+    fn new(at: f32, len: usize, stride: usize) -> Tap {
+        let at = at.clamp(0.0, (len - 1) as f32);
+        let i = at as usize;
+        Tap { near: i * stride, far: (i + 1).min(len - 1) * stride, weight: ((at - i as f32) * 256.0) as u32 }
+    }
+}
+
 impl Frame {
     pub fn new(w: usize, h: usize, rgba: [u8; 4]) -> Self {
         Frame { w, h, data: rgba.repeat(w * h) }
@@ -36,21 +51,6 @@ impl Frame {
         let i = (y * self.w + x) * 4;
         self.data[i..i + 4].try_into().unwrap()
     }
-    #[inline]
-    pub fn sample(&self, fx: f32, fy: f32) -> [u8; 4] {
-        let x = fx.clamp(0.0, (self.w - 1) as f32);
-        let y = fy.clamp(0.0, (self.h - 1) as f32);
-        let (x0, y0) = (x as usize, y as usize);
-        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
-        let (ax, ay) = (((x - x0 as f32) * 256.0) as u32, ((y - y0 as f32) * 256.0) as u32);
-        let (a, b, c, d) = (self.px(x0, y0), self.px(x1, y0), self.px(x0, y1), self.px(x1, y1));
-        std::array::from_fn(|i| {
-            let top = a[i] as u32 * (256 - ax) + b[i] as u32 * ax;
-            let bot = c[i] as u32 * (256 - ax) + d[i] as u32 * ax;
-            ((top * (256 - ay) + bot * ay) >> 16) as u8
-        })
-    }
-
     /// Draw `src` into the rectangle (pixels) with alpha blending.
     pub fn draw(&mut self, src: &Frame, rect: [i32; 4], view: View, opacity: f32) {
         let [rx, ry, rw, rh] = rect;
@@ -96,33 +96,63 @@ impl Frame {
             });
             return;
         }
-        // At scale 1 every pixel centre lands on a source pixel, so bilinear weights are zero.
-        let exact = k == 1.0 && ox.fract() == 0.0 && oy.fract() == 0.0;
+        // Each screen column and each screen row maps to one source axis, so the
+        // positions and weights are worked out once instead of for every pixel.
+        let angle = view.rotate % 360;
+        let across = |x: i32| {
+            let mut dx = (x - rx) as f32 + 0.5;
+            if view.mirror {
+                dx = rw as f32 - dx;
+            }
+            let u = cx + (dx - rw as f32 / 2.0) / k;
+            (u >= 0.0 && u < sw).then(|| match angle {
+                90 => Tap::new(sw - u - 0.5, src.h, src.w * 4),
+                180 => Tap::new(sw - u - 0.5, src.w, 4),
+                270 => Tap::new(u - 0.5, src.h, src.w * 4),
+                _ => Tap::new(u - 0.5, src.w, 4),
+            })
+        };
+        let down = |dy: i32| {
+            let v = cy + (dy as f32 + 0.5 - rh as f32 / 2.0) / k;
+            (v >= 0.0 && v < sh).then(|| match angle {
+                90 => Tap::new(v - 0.5, src.w, 4),
+                180 => Tap::new(sh - v - 0.5, src.h, src.w * 4),
+                270 => Tap::new(sh - v - 0.5, src.w, 4),
+                _ => Tap::new(v - 0.5, src.h, src.w * 4),
+            })
+        };
+        let first = rx.max(0);
+        let columns: Vec<Option<Tap>> = (first..(rx + rw).min(w as i32)).map(across).collect();
+        if columns.is_empty() {
+            return;
+        }
+        let data = &src.data[..];
         self.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
             let dy = y as i32 - ry;
             if dy < 0 || dy >= rh {
                 return;
             }
-            for x in rx.max(0)..(rx + rw).min(w as i32) {
-                let mut dx = (x - rx) as f32 + 0.5;
-                if view.mirror {
-                    dx = rw as f32 - dx;
-                }
-                let u = cx + (dx - rw as f32 / 2.0) / k;
-                let v = cy + (dy as f32 + 0.5 - rh as f32 / 2.0) / k;
-                if u < 0.0 || v < 0.0 || u >= sw || v >= sh {
-                    continue;
-                }
-                let (mut a, mut b) = match view.rotate % 360 {
-                    90 => (v, sw - u),
-                    180 => (sw - u, sh - v),
-                    270 => (sh - v, u),
-                    _ => (u, v),
+            let Some(r) = down(dy) else { return };
+            let out = &mut row[first as usize * 4..(first as usize + columns.len()) * 4];
+            for (d, c) in out.chunks_exact_mut(4).zip(&columns) {
+                let Some(c) = c else { continue };
+                let at = |i: usize| -> [u8; 4] { data[i..i + 4].try_into().unwrap() };
+                let pixel = if r.weight | c.weight == 0 {
+                    at(r.near + c.near)
+                } else {
+                    let (p, q) = (at(r.near + c.near), at(r.near + c.far));
+                    let (s, t) = (at(r.far + c.near), at(r.far + c.far));
+                    std::array::from_fn(|i| {
+                        let near = p[i] as u32 * (256 - c.weight) + q[i] as u32 * c.weight;
+                        let far = s[i] as u32 * (256 - c.weight) + t[i] as u32 * c.weight;
+                        ((near * (256 - r.weight) + far * r.weight) >> 16) as u8
+                    })
                 };
-                a -= 0.5;
-                b -= 0.5;
-                let pixel = if exact { src.px((a.max(0.0) as usize).min(src.w - 1), (b.max(0.0) as usize).min(src.h - 1)) } else { src.sample(a, b) };
-                blend(&mut row[x as usize * 4..x as usize * 4 + 4], pixel, op);
+                if op == 255 && pixel[3] == 255 {
+                    d.copy_from_slice(&pixel);
+                } else {
+                    blend(d, pixel, op);
+                }
             }
         });
     }

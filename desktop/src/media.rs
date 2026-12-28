@@ -58,7 +58,7 @@ impl Drop for Pipe {
     }
 }
 
-const RGBA_SINK: &str = "videoconvert ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
+const RGBA_SINK: &str = "videoconvert n-threads=4 ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 
 fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
     pipe.sink("out")?.set_callbacks(
