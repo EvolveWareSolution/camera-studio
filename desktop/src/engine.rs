@@ -1,4 +1,5 @@
 //! One thread that turns the configuration into running sources and outputs.
+use crate::compose::{Op, Painter};
 use crate::audio::{Mixer, VirtualMic, BLOCK, RATE};
 use crate::config::{load_json, save_json, Config};
 use crate::effects::{self, Analyzer, Background};
@@ -84,8 +85,11 @@ struct Engine {
     deck: Option<Arc<AtomicBool>>,
     framing: (f32, f32, f32),
     last_scene: String,
-    transition: Option<(Frame, Instant)>,
-    canvas: Frame,
+    transition: Option<(Shared, Instant)>,
+    canvas: Shared,
+    painter: Painter,
+    /// Rendered text, by content and size.
+    texts: HashMap<(String, i32, i32, u32), Shared>,
     sent_phone: Value,
     autostart: Option<bool>,
     tick: u64,
@@ -126,7 +130,9 @@ impl Engine {
             framing: (1.0, 0.5, 0.5),
             last_scene: String::new(),
             transition: None,
-            canvas: Frame::new(1280, 720, [0, 0, 0, 255]),
+            canvas: Arc::new(Frame::new(1280, 720, [0, 0, 0, 255])),
+            painter: Painter::new(),
+            texts: HashMap::new(),
             sent_phone: Value::Null,
             autostart: None,
             tick: 0,
@@ -394,8 +400,26 @@ impl Engine {
         .map(|f| f.0.clone())
     }
 
+    /// Add a block of text, `width` wide. It is drawn once into a picture of its own.
+    #[allow(clippy::too_many_arguments)]
+    fn text_op(&mut self, ops: &mut Vec<Op>, used: &mut HashMap<(String, i32, i32, u32), Shared>, text: &str, (x, y, width): (i32, i32, i32), size: f32, canvas_h: usize) {
+        let width = width.max(1);
+        // Tall enough for the lines the text has, wrapping included, but never more than the canvas.
+        let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+        let wraps = (longest * size * 0.6 / width as f32).ceil().max(1.0) * 2.0;
+        let height = ((text.lines().count().max(1) as f32 * wraps * size * 1.3) as i32).clamp(1, canvas_h as i32);
+        let key = (text.to_string(), width, height, size.to_bits());
+        let pic = self.texts.get(&key).cloned().unwrap_or_else(|| {
+            let mut f = Frame::new(width as usize, height as usize, [0; 4]);
+            self.text.draw(&mut f, text, 0, 0, width, size);
+            Arc::new(f)
+        });
+        used.insert(key, pic.clone());
+        ops.push(draw(&pic, [x, y, width, height], View::default()));
+    }
+
     /// Camera picture with the Image and Effects tabs applied.
-    fn process(&mut self, src: &Frame, phone: bool, w: usize, h: usize) -> (Frame, View) {
+    fn process(&mut self, src: &Shared, phone: bool, w: usize, h: usize) -> (Shared, View) {
         let cfg = self.app.cfg.clone();
         let mut view = View {
             // The phone may have mirrored its picture before sending it.
@@ -405,6 +429,26 @@ impl Engine {
             zoom: if phone { 1.0 } else { cfg.num("image.zoom") },
             ..View::default()
         };
+        let bg = cfg.text("fx.background");
+        let depth = cfg.num("fx.depth");
+        let framing = cfg.flag("image.autoFraming");
+        let (fill, spot, ar) = (cfg.num("fx.fill"), cfg.flag("fx.spotlight"), cfg.text("fx.ar"));
+        let want_mask = bg != "Original" || depth > 0.0;
+        let want_face = framing || fill > 0.0 || spot || ar == "Glasses";
+        let grade = effects::Grade {
+            exposure: if phone { 0.0 } else { cfg.num("image.exposure") },
+            white_balance: cfg.num("image.whiteBalance"),
+            saturation: cfg.num("image.saturation"),
+            contrast: cfg.num("image.contrast"),
+            low_light: cfg.flag("fx.lowLight"),
+        };
+        // Without effects the camera frame goes to the painter as it is.
+        let plain = !want_mask && !want_face && grade.is_neutral() && cfg.num("fx.retouch") <= 0.0 && !["Warm film", "Sparkle"].contains(&ar.as_str());
+        if plain {
+            self.framing = (1.0, 0.5, 0.5);
+            return (src.clone(), view);
+        }
+
         // Work at output resolution, without zoom or mirroring yet.
         let turned = view.rotate % 180 != 0;
         let (sw, sh) = if turned { (src.h, src.w) } else { (src.w, src.h) };
@@ -414,12 +458,6 @@ impl Engine {
         pic.draw(src, [0, 0, pw as i32, ph as i32], View { rotate: view.rotate, ..View::default() }, 1.0);
         view.rotate = 0;
 
-        let bg = cfg.text("fx.background");
-        let depth = cfg.num("fx.depth");
-        let framing = cfg.flag("image.autoFraming");
-        let (fill, spot, ar) = (cfg.num("fx.fill"), cfg.flag("fx.spotlight"), cfg.text("fx.ar"));
-        let want_mask = bg != "Original" || depth > 0.0;
-        let want_face = framing || fill > 0.0 || spot || ar == "Glasses";
         // The copy is large, so make it only when an effect will look at it.
         if self.tick % 2 == 0 && (want_mask || want_face) {
             self.analyzer.submit(Arc::new(pic.clone()), want_mask, want_face);
@@ -437,13 +475,7 @@ impl Engine {
             };
             effects::background(&mut pic, &mask, choice);
         }
-        effects::grade(&mut pic, &effects::Grade {
-            exposure: if phone { 0.0 } else { cfg.num("image.exposure") },
-            white_balance: cfg.num("image.whiteBalance"),
-            saturation: cfg.num("image.saturation"),
-            contrast: cfg.num("image.contrast"),
-            low_light: cfg.flag("fx.lowLight"),
-        });
+        effects::grade(&mut pic, &grade);
         effects::retouch(&mut pic, cfg.num("fx.retouch"));
         effects::light(&mut pic, face, fill, spot);
         effects::ar(&mut pic, &ar, face, self.tick);
@@ -460,7 +492,7 @@ impl Engine {
             view.cx = self.framing.1;
             view.cy = self.framing.2;
         }
-        (pic, view)
+        (Arc::new(pic), view)
     }
 
     fn render(&mut self) {
@@ -488,8 +520,10 @@ impl Engine {
             layers.push(cam(0, "1", [0.72, 0.04, 0.25, 0.25]));
         }
 
-        let mut canvas = Frame::new(w, h, [0, 0, 0, 255]);
-        let mut processed: Option<(Frame, View)> = None;
+        let cpu_only = cfg.text("video.compositor") == "CPU";
+        let mut ops = Vec::new();
+        let mut texts = HashMap::new();
+        let mut processed: Option<(Shared, View)> = None;
         self.web.retain(|id, _| layers.iter().any(|l| l.id == *id));
         for l in layers.iter().filter(|l| l.visible) {
             let r = [
@@ -509,64 +543,65 @@ impl Engine {
                             processed = Some(self.process(f, phone, w, h));
                         }
                         let (pic, view) = processed.as_ref().unwrap();
-                        canvas.draw(pic, r, *view, 1.0);
+                        ops.push(draw(pic, r, *view));
                     } else {
-                        canvas.draw(f, r, View::default(), 1.0);
+                        ops.push(draw(f, r, View::default()));
                     }
                 }
                 "screen" => {
                     if let Some(f) = self.sources.get("screen").and_then(|s| s.latest.lock().unwrap().as_ref().map(|x| x.0.clone())) {
-                        canvas.draw(&f, r, View { cover: false, ..View::default() }, 1.0);
+                        ops.push(draw(&f, r, View { cover: false, ..View::default() }));
                     }
                 }
                 "image" | "background" => {
                     if let Some(img) = self.image(&l.value) {
-                        canvas.draw(&img, r, View { cover: l.kind == "background", ..View::default() }, 1.0);
+                        ops.push(draw(&img, r, View { cover: l.kind == "background", ..View::default() }));
                     }
                 }
-                "text" => self.text.draw(&mut canvas, &l.value, r[0], r[1], r[2], 56.0 * unit),
+                "text" => self.text_op(&mut ops, &mut texts, &l.value, (r[0], r[1], r[2]), 56.0 * unit, h),
                 "lowerthird" => {
-                    canvas.fill(r, [20, 22, 24, 215]);
-                    canvas.fill([r[0], r[1], (8.0 * unit) as i32, r[3]], accent(&cfg.text("general.theme")));
-                    self.text.draw(&mut canvas, &l.value, r[0] + (24.0 * unit) as i32, r[1] + (12.0 * unit) as i32, r[2], 32.0 * unit);
+                    ops.push(Op::Fill { rect: r, rgba: [20, 22, 24, 215] });
+                    ops.push(Op::Fill { rect: [r[0], r[1], (8.0 * unit) as i32, r[3]], rgba: accent(&cfg.text("general.theme")) });
+                    self.text_op(&mut ops, &mut texts, &l.value, (r[0] + (24.0 * unit) as i32, r[1] + (12.0 * unit) as i32, r[2]), 32.0 * unit, h);
                 }
                 "chat" => {
-                    canvas.fill(r, [0, 0, 0, 140]);
+                    ops.push(Op::Fill { rect: r, rgba: [0, 0, 0, 140] });
                     let lines = self.chat.as_ref().map(|c| c.lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
                     let text = if lines.is_empty() { "Chat" } else { &lines };
-                    self.text.draw(&mut canvas, text, r[0] + 8, r[1] + 8, r[2] - 16, 20.0 * unit);
+                    self.text_op(&mut ops, &mut texts, text, (r[0] + 8, r[1] + 8, r[2] - 16), 20.0 * unit, h);
                 }
                 "web" => {
                     let o = self.web.entry(l.id).or_insert_with(|| WebOverlay::start(&l.value, r[2].max(64) as usize, r[3].max(64) as usize));
                     let f = o.frame.lock().unwrap().clone();
                     if let Some(f) = f {
-                        canvas.draw(&f, r, View::default(), 1.0);
+                        ops.push(draw(&f, r, View::default()));
                     }
                 }
                 _ => {}
             }
         }
+        // Only the text that is still on screen stays cached.
+        self.texts = texts;
 
         if let Some((old, at)) = &self.transition {
             let t = at.elapsed().as_secs_f32() / 0.35;
+            let full = [0, 0, w as i32, h as i32];
             if t >= 1.0 || (old.w, old.h) != (w, h) {
                 self.transition = None;
             } else if cfg.text("layout.transition") == "Slide" {
-                canvas.draw(old, [-(t * w as f32) as i32, 0, w as i32, h as i32], View::default(), 1.0);
+                ops.push(draw(old, [-(t * w as f32) as i32, 0, w as i32, h as i32], View::default()));
             } else {
-                canvas.draw(old, [0, 0, w as i32, h as i32], View::default(), 1.0 - t);
+                ops.push(Op::Draw { src: old.clone(), rect: full, view: View::default(), opacity: 1.0 - t });
             }
         }
-        self.canvas = canvas;
+        self.canvas = Arc::new(self.painter.paint(w, h, &ops, cpu_only));
 
         if let Some(v) = &mut self.vcam {
             v.send(&self.canvas);
         }
         let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
             let (pw, ph) = portrait_size(w, h);
-            let mut p = Frame::new(pw, ph, [0, 0, 0, 255]);
-            p.draw(&self.canvas, [0, 0, pw as i32, ph as i32], View::default(), 1.0);
-            p
+            self.painter.paint(pw, ph, &[draw(&self.canvas, [0, 0, pw as i32, ph as i32], View::default())], cpu_only)
         });
         for (name, o) in self.records.iter().chain(&self.streams) {
             match name.as_str() {
@@ -578,6 +613,7 @@ impl Engine {
             }
         }
 
+        let composed = self.painter.label();
         let (connected, decoder) = {
             let p = app.server.phone.lock().unwrap();
             (p.connected.clone(), p.decoder[0])
@@ -591,9 +627,10 @@ impl Engine {
         if let Some(d) = decoder {
             state = format!("{state} · decode: {d}");
         }
+        state = format!("{state} · compose: {composed}");
         let anything = !cameras.is_empty() || layers.iter().any(|l| l.visible && l.kind != "camera" && l.kind != "screen") || self.sources.contains_key("screen");
         let mut v = app.view.lock().unwrap();
-        v.preview = anything.then(|| Arc::new(self.canvas.clone()));
+        v.preview = anything.then(|| self.canvas.clone());
         v.status = state;
         v.level = self.mixer.level;
         v.live = live;
@@ -608,6 +645,10 @@ fn upright(f: Shared, degrees: u16) -> Shared {
     let mut out = Frame::new(w, h, [0, 0, 0, 255]);
     out.draw(&f, [0, 0, w as i32, h as i32], View { rotate: degrees, ..View::default() }, 1.0);
     Arc::new(out)
+}
+
+fn draw(src: &Shared, rect: [i32; 4], view: View) -> Op {
+    Op::Draw { src: src.clone(), rect, view, opacity: 1.0 }
 }
 
 fn accent(theme: &str) -> [u8; 4] {

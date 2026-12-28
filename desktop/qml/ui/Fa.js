@@ -131,6 +131,7 @@ var words = {
  "Codec": "کدک",
  "Auto": "خودکار",
  "Video decoding": "رمزگشایی ویدیو",
+ "Picture processing": "پردازش تصویر",
  "Hardware encoding": "کدگذاری سخت‌افزاری",
  "Format": "قالب",
  "Quality": "کیفیت",

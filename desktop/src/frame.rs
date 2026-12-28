@@ -1,4 +1,5 @@
 //! RGBA frames and the few drawing primitives the compositor needs.
+use crate::compose::{placement, Placement};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -57,14 +58,7 @@ impl Frame {
         if rw <= 0 || rh <= 0 || src.w == 0 || src.h == 0 {
             return;
         }
-        let turned = view.rotate % 180 != 0;
-        let (sw, sh) = if turned { (src.h as f32, src.w as f32) } else { (src.w as f32, src.h as f32) };
-        let (kx, ky) = (rw as f32 / sw, rh as f32 / sh);
-        let k = if view.cover { kx.max(ky) } else { kx.min(ky) } * view.zoom.max(1.0);
-        // Visible size in rotated-source pixels, and its centre clamped inside the source.
-        let (vw, vh) = (rw as f32 / k, rh as f32 / k);
-        let clamp = |c: f32, v: f32, s: f32| if v >= s { s / 2.0 } else { (c * s).clamp(v / 2.0, s - v / 2.0) };
-        let (cx, cy) = (clamp(view.cx, vw, sw), clamp(view.cy, vh, sh));
+        let Placement { k, cx, cy, sw, sh } = placement((src.w, src.h), rect, view);
         let w = self.w;
         let op = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
         // Unscaled, pixel-aligned drawing (the usual case for camera frames) needs no resampling.

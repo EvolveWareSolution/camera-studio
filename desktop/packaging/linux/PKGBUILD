@@ -11,6 +11,7 @@ depends=(qt6-base qt6-declarative qt6-svg gstreamer gst-plugins-base gst-plugins
   gst-plugin-va gst-plugins-ugly gst-libav systemd-libs hidapi libpulse)
 optdepends=('v4l2loopback-dkms: virtual camera'
   'intel-media-driver: GPU video decoding on Intel'
+  'vulkan-icd-loader: GPU picture processing'
   'gst-plugin-pipewire: screen capture on Wayland'
   'android-tools: phone over USB'
   'gphoto2: DSLR over USB'

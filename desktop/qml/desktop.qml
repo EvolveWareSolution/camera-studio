@@ -272,6 +272,7 @@ Dock { text: win.live ? "End stream" : "Go live"; path: "M12 11v2M8 8a6 6 0 0 0 
                     Pick { label: "Frame rate"; key: "video.fps"; model: ["30 fps", "24 fps", "60 fps"] }
                     Pick { label: "Codec"; key: "video.codec"; model: ["H.264", "HEVC"] }
                     Pick { label: "Video decoding"; key: "video.decoder"; model: ["Auto", "CPU"] }
+                    Pick { label: "Picture processing"; key: "video.compositor"; model: ["Auto", "CPU"] }
                     Tgl { text: "Hardware encoding"; key: "video.hardware" }
                 }
                 Page {

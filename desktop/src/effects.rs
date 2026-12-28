@@ -151,9 +151,15 @@ pub struct Grade {
     pub low_light: bool,
 }
 
+impl Grade {
+    pub fn is_neutral(&self) -> bool {
+        self.exposure == 0.0 && self.white_balance == 0.0 && self.saturation == 0.0 && self.contrast == 0.0 && !self.low_light
+    }
+}
+
 /// Colour controls. Sliders: exposure -2..2 stops, others -5..5.
 pub fn grade(f: &mut Frame, g: &Grade) {
-    if g.exposure == 0.0 && g.white_balance == 0.0 && g.saturation == 0.0 && g.contrast == 0.0 && !g.low_light {
+    if g.is_neutral() {
         return;
     }
     let gain = 2f32.powf(g.exposure);

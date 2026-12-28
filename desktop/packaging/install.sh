@@ -55,7 +55,7 @@ package_lists() {
   case $family in
     debian)
       read -r -d '' -a REQUIRED < <(cat packaging/build-deps.txt packaging/runtime-deps.txt) || true
-      OPTIONAL=("linux-headers-$(uname -r)" mesa-va-drivers "intel-media-va-driver|i965-va-driver") ;;
+      OPTIONAL=("linux-headers-$(uname -r)" libvulkan1 mesa-vulkan-drivers mesa-va-drivers "intel-media-va-driver|i965-va-driver") ;;
     arch)
       # Headers must match the installed kernel (linux, linux-lts, linux-zen, ...).
       local kernel=linux f
@@ -64,7 +64,7 @@ package_lists() {
       REQUIRED=(base-devel pkgconf qt6-base qt6-declarative qt6-svg
         gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va gst-plugins-ugly gst-libav
         systemd-libs hidapi libpulse)
-      OPTIONAL=("$kernel-headers" v4l2loopback-dkms gst-plugin-pipewire android-tools gphoto2 noto-fonts intel-media-driver) ;;
+      OPTIONAL=("$kernel-headers" v4l2loopback-dkms gst-plugin-pipewire android-tools gphoto2 noto-fonts intel-media-driver vulkan-icd-loader) ;;
     rpm)
       REQUIRED=(gcc gcc-c++ make "pkgconf-pkg-config|pkgconf"
         qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg
@@ -75,6 +75,7 @@ package_lists() {
       OPTIONAL=(gstreamer1-plugins-bad-freeworld pipewire-gstreamer
         akmod-v4l2loopback "kernel-devel-$(uname -r)|kernel-devel"
         android-tools gphoto2 pulseaudio-utils
+        vulkan-loader mesa-vulkan-drivers
         mesa-va-drivers "libva-intel-media-driver|intel-media-driver"
         "google-noto-sans-arabic-fonts|google-noto-sans-arabic-vf-fonts") ;;
   esac
@@ -141,12 +142,12 @@ done
 # Fedora / RHEL: build the kernel module now instead of at the next boot.
 if [ "$family" = rpm ] && command -v akmods >/dev/null; then sudo akmods --force || true; fi
 
-# Rust 1.85 or newer is needed; many distributions ship an older one.
+# Rust 1.96 or newer is needed; many distributions ship an older one.
 rust_ok() {
   local v major minor
   v="$(cargo --version 2>/dev/null | awk '{print $2}')" || return 1
   IFS=. read -r major minor _ <<<"$v"
-  [ -n "${minor:-}" ] && { [ "$major" -gt 1 ] || [ "$minor" -ge 85 ]; }
+  [ -n "${minor:-}" ] && { [ "$major" -gt 1 ] || [ "$minor" -ge 96 ]; }
 }
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! rust_ok; then
@@ -157,7 +158,7 @@ if ! rust_ok; then
     command -v curl >/dev/null || "${install[@]}" curl
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
   fi
-  rust_ok || die "Rust 1.85 or newer is still not available; see https://rustup.rs"
+  rust_ok || die "Rust 1.96 or newer is still not available; see https://rustup.rs"
 fi
 
 if [ -z "${QMAKE:-}" ]; then

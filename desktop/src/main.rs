@@ -2,10 +2,12 @@
 // No console window behind the app on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod audio;
+mod compose;
 mod config;
 mod effects;
 mod engine;
 mod frame;
+mod gpu;
 mod media;
 mod output;
 mod platform;

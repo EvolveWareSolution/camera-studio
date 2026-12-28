@@ -1,0 +1,393 @@
+//! wgpu (Vulkan, Direct3D 12 or OpenGL) version of the compositor.
+use crate::compose::{placement, Op};
+use crate::frame::{Frame, Shared};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use wgpu::util::DeviceExt;
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// One quad. The fragment shader repeats the mapping of `Frame::draw`.
+const DRAW: &str = r#"
+struct P {
+    rect: vec4f,    // x, y, width, height on the canvas
+    place: vec4f,   // cx, cy, k, opacity
+    size: vec4f,    // rotated source width and height, canvas width and height
+    color: vec4f,
+    flags: vec4u,   // mirror, rotation, solid
+}
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var linear: sampler;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let corner = vec2f(f32(i & 1u), f32((i >> 1u) & 1u));
+    let at = (p.rect.xy + corner * p.rect.zw) / p.size.zw;
+    return vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    if p.flags.z == 1u { return p.color; }
+    var d = pos.xy - p.rect.xy;
+    if p.flags.x == 1u { d.x = p.rect.z - d.x; }
+    let u = p.place.x + (d.x - p.rect.z / 2.0) / p.place.z;
+    let v = p.place.y + (d.y - p.rect.w / 2.0) / p.place.z;
+    let sw = p.size.x;
+    let sh = p.size.y;
+    if u < 0.0 || u >= sw || v < 0.0 || v >= sh { discard; }
+    var at = vec2f(u / sw, v / sh);
+    if p.flags.y == 90u { at = vec2f(v / sh, (sw - u) / sw); }
+    if p.flags.y == 180u { at = vec2f((sw - u) / sw, (sh - v) / sh); }
+    if p.flags.y == 270u { at = vec2f((sh - v) / sh, u / sw); }
+    let c = textureSampleLevel(tex, linear, at, 0.0);
+    return vec4f(c.rgb, c.a * p.place.w);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Params {
+    rect: [f32; 4],
+    place: [f32; 4],
+    size: [f32; 4],
+    color: [f32; 4],
+    flags: [u32; 4],
+}
+
+/// Plain numbers only, so the bytes can be handed to the GPU as they are.
+pub fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+struct Target {
+    tex: wgpu::Texture,
+    buffer: wgpu::Buffer,
+    w: usize,
+    h: usize,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// Textures of frames that are still alive, by the frame's address.
+    frames: HashMap<usize, (Weak<Frame>, Arc<wgpu::Texture>)>,
+    /// Textures of dead frames, ready to be filled again.
+    spare: Vec<Arc<wgpu::Texture>>,
+    targets: Vec<Target>,
+}
+
+pub struct Gpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    blank: wgpu::Texture,
+    cache: Mutex<Cache>,
+    /// Set by the error handler or on device loss.
+    failed: Arc<AtomicBool>,
+}
+
+impl Gpu {
+    /// One device for the whole program.
+    pub fn shared() -> Result<Arc<Gpu>> {
+        static GPU: OnceLock<std::result::Result<Arc<Gpu>, String>> = OnceLock::new();
+        GPU.get_or_init(|| Gpu::open().map(Arc::new).map_err(|e| format!("{e:#}"))).clone().map_err(|e| anyhow!(e))
+    }
+
+    fn open() -> Result<Gpu> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        // A software renderer is slower than our own CPU code; the variable is for tests.
+        let software_ok = std::env::var_os("CAMERA_STUDIO_SOFTWARE_GPU").is_some();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("no GPU found")?;
+        let info = adapter.get_info();
+        // Some OpenGL drivers do not admit to being software, so the name is checked too.
+        let name = info.name.to_lowercase();
+        let software = info.device_type == wgpu::DeviceType::Cpu || ["llvmpipe", "softpipe", "swiftshader"].iter().any(|s| name.contains(s));
+        ensure!(software_ok || !software, "only a software renderer ({})", info.name);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() }))?;
+        eprintln!("GPU: {} ({:?})", info.name, info.backend);
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let f = failed.clone();
+        device.on_uncaptured_error(Arc::new(move |e| {
+            eprintln!("GPU error: {e}");
+            f.store(true, Ordering::Relaxed);
+        }));
+        let f = failed.clone();
+        device.set_device_lost_callback(move |_, message| {
+            eprintln!("GPU lost: {message}");
+            f.store(true, Ordering::Relaxed);
+        });
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(DRAW.into()) });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FORMAT,
+                    // The same rule as `frame::blend` on an opaque canvas.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let blank = texture(&device, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
+        Ok(Gpu { device, queue, pipeline, sampler, blank, cache: Default::default(), failed })
+    }
+
+    fn usable(&self) -> Result<()> {
+        ensure!(!self.failed.load(Ordering::Relaxed), "the GPU reported an error");
+        Ok(())
+    }
+
+    /// The texture holding this frame, uploaded the first time it is seen.
+    fn upload(&self, cache: &mut Cache, f: &Shared) -> Result<Arc<wgpu::Texture>> {
+        let limit = self.device.limits().max_texture_dimension_2d as usize;
+        ensure!(f.w <= limit && f.h <= limit, "a {}x{} picture is too large for this GPU", f.w, f.h);
+        let key = Arc::as_ptr(f) as usize;
+        if let Some((alive, t)) = cache.frames.get(&key) {
+            if alive.upgrade().is_some() {
+                return Ok(t.clone());
+            }
+        }
+        let fits = |t: &Arc<wgpu::Texture>| t.width() as usize == f.w && t.height() as usize == f.h;
+        let t = match cache.spare.iter().position(fits) {
+            Some(i) => cache.spare.swap_remove(i),
+            None => Arc::new(texture(&self.device, f.w, f.h, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)),
+        };
+        self.queue.write_texture(
+            t.as_image_copy(),
+            &f.data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(f.w as u32 * 4), rows_per_image: None },
+            t.size(),
+        );
+        if let Some((_, old)) = cache.frames.insert(key, (Arc::downgrade(f), t.clone())) {
+            cache.spare.push(old);
+        }
+        Ok(t)
+    }
+
+    /// Paint `ops` over black and read the result back.
+    pub fn paint(&self, w: usize, h: usize, ops: &[Op]) -> Result<Frame> {
+        self.usable()?;
+        if w == 0 || h == 0 {
+            bail!("empty canvas");
+        }
+        let mut cache = self.cache.lock().unwrap();
+        // Frames that nobody holds any more free their textures for reuse.
+        let dead: Vec<usize> = cache.frames.iter().filter(|(_, v)| v.0.strong_count() == 0).map(|(k, _)| *k).collect();
+        for k in dead {
+            if let Some((_, t)) = cache.frames.remove(&k) {
+                cache.spare.push(t);
+            }
+        }
+        let excess = cache.spare.len().saturating_sub(6);
+        cache.spare.drain(..excess);
+
+        let mut binds = Vec::new();
+        for op in ops {
+            let size = |sw: f32, sh: f32| [sw, sh, w as f32, h as f32];
+            let (params, tex) = match op {
+                Op::Draw { src, rect, view, opacity } => {
+                    if rect[2] <= 0 || rect[3] <= 0 || src.w == 0 || src.h == 0 {
+                        continue;
+                    }
+                    let p = placement((src.w, src.h), *rect, *view);
+                    let params = Params {
+                        rect: rect.map(|v| v as f32),
+                        place: [p.cx, p.cy, p.k, opacity.clamp(0.0, 1.0)],
+                        size: size(p.sw, p.sh),
+                        color: [0.0; 4],
+                        flags: [view.mirror as u32, (view.rotate % 360) as u32, 0, 0],
+                    };
+                    (params, Some(self.upload(&mut cache, src)?))
+                }
+                Op::Fill { rect, rgba } => {
+                    if rect[2] <= 0 || rect[3] <= 0 {
+                        continue;
+                    }
+                    let params = Params {
+                        rect: rect.map(|v| v as f32),
+                        place: [0.0; 4],
+                        size: size(1.0, 1.0),
+                        color: rgba.map(|c| c as f32 / 255.0),
+                        flags: [0, 0, 1, 0],
+                    };
+                    (params, None)
+                }
+            };
+            let view = tex.as_deref().unwrap_or(&self.blank).create_view(&Default::default());
+            let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes(&[params]), usage: wgpu::BufferUsages::UNIFORM });
+            binds.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            }));
+        }
+
+        if !cache.targets.iter().any(|t| t.w == w && t.h == h) {
+            let limit = self.device.limits().max_texture_dimension_2d as usize;
+            ensure!(w <= limit && h <= limit, "canvas too large for this GPU");
+            cache.targets.truncate(3);
+            cache.targets.push(Target {
+                tex: texture(&self.device, w, h, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC),
+                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: (row_bytes(w) * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                w,
+                h,
+            });
+        }
+        let target = cache.targets.iter().find(|t| t.w == w && t.h == h).unwrap();
+        let view = target.tex.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            for bind in &binds {
+                pass.set_bind_group(0, bind, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            target.tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &target.buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes(w) as u32), rows_per_image: None },
+            },
+            target.tex.size(),
+        );
+        let submitted = self.queue.submit([encoder.finish()]).context("nothing was submitted")?;
+        let data = self.read(&target.buffer, submitted)?;
+        let mut out = Vec::with_capacity(w * h * 4);
+        for row in data.chunks(row_bytes(w)) {
+            out.extend_from_slice(&row[..w * 4]);
+        }
+        drop(data);
+        target.buffer.unmap();
+        self.usable()?;
+        Ok(Frame { w, h, data: out })
+    }
+
+    /// Wait for `submitted` and map the buffer. The caller unmaps it.
+    pub fn read(&self, buffer: &wgpu::Buffer, submitted: wgpu::SubmissionIndex) -> Result<wgpu::BufferView> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(std::time::Duration::from_secs(5)) })?;
+        rx.recv_timeout(std::time::Duration::from_secs(5)).context("the GPU did not answer")??;
+        Ok(buffer.slice(..).get_mapped_range()?)
+    }
+}
+
+/// Bytes per row in a readback buffer, which must be a multiple of 256.
+pub fn row_bytes(w: usize) -> usize {
+    (w * 4).div_ceil(256) * 256
+}
+
+pub fn texture(device: &wgpu::Device, w: usize, h: usize, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::compose::paint_cpu;
+    use crate::frame::View;
+
+    /// Tests run on whatever Vulkan / D3D12 there is, software included. None: nothing to test.
+    pub fn gpu() -> Option<Arc<Gpu>> {
+        std::env::set_var("CAMERA_STUDIO_SOFTWARE_GPU", "1");
+        Gpu::shared().map_err(|e| eprintln!("skipped: {e:#}")).ok()
+    }
+
+    pub fn picture(w: usize, h: usize, alpha: u8) -> Shared {
+        let data = (0..w * h).flat_map(|i| [((i % w) * 255 / w) as u8, ((i / w) * 255 / h) as u8, ((i % w / 16 + i / w / 16) % 2 * 200) as u8, alpha]).collect();
+        Arc::new(Frame { w, h, data })
+    }
+
+    /// Mean absolute difference per channel, and the share of channels off by more than 8.
+    pub fn difference(a: &Frame, b: &Frame) -> (f32, f32) {
+        assert_eq!((a.w, a.h), (b.w, b.h));
+        let d: Vec<u8> = a.data.iter().zip(&b.data).map(|(x, y)| x.abs_diff(*y)).collect();
+        (d.iter().map(|&v| v as f32).sum::<f32>() / d.len() as f32, d.iter().filter(|&&v| v > 8).count() as f32 / d.len() as f32)
+    }
+
+    #[test]
+    fn matches_the_cpu() {
+        let Some(gpu) = gpu() else { return };
+        let (cam, glass) = (picture(320, 180, 255), picture(64, 64, 128));
+        let full = [0, 0, 640, 360];
+        let draw = |src: &Shared, rect, view, opacity| Op::Draw { src: src.clone(), rect, view, opacity };
+        let mut cases = vec![vec![
+            draw(&cam, full, View::default(), 1.0),
+            draw(&glass, [40, 30, 200, 120], View { cover: false, ..View::default() }, 1.0),
+            draw(&cam, [-100, 200, 300, 200], View::default(), 0.5),
+            Op::Fill { rect: [300, 10, 400, 50], rgba: [20, 22, 24, 215] },
+        ]];
+        for rotate in [0, 90, 180, 270] {
+            for mirror in [false, true] {
+                cases.push(vec![draw(&cam, [10, 5, 601, 340], View { rotate, mirror, zoom: 1.3, cx: 0.3, cy: 0.8, cover: true }, 1.0)]);
+                cases.push(vec![draw(&cam, full, View { rotate, mirror, cover: false, ..View::default() }, 1.0)]);
+            }
+        }
+        for (i, ops) in cases.iter().enumerate() {
+            let (mean, far) = difference(&gpu.paint(640, 360, ops).unwrap(), &paint_cpu(640, 360, ops));
+            assert!(mean < 1.0 && far < 0.01, "case {i}: mean {mean}, far {far}");
+        }
+        // A second canvas size, odd widths included.
+        let ops = [draw(&cam, [0, 0, 405, 720], View::default(), 1.0)];
+        let (mean, _) = difference(&gpu.paint(405, 720, &ops).unwrap(), &paint_cpu(405, 720, &ops));
+        assert!(mean < 1.0, "portrait: {mean}");
+    }
+}

@@ -18,6 +18,7 @@ Recommends:     akmod-v4l2loopback pipewire-gstreamer gstreamer1-plugins-bad-fre
 Recommends:     android-tools gphoto2
 # GPU video decoding.
 Recommends:     mesa-va-drivers libva-intel-media-driver
+Recommends:     vulkan-loader mesa-vulkan-drivers
 
 %description
 Scenes, effects, recording, streaming and a virtual camera.

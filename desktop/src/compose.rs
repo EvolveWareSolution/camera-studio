@@ -1,0 +1,100 @@
+//! One picture is described as a list of operations, then painted on the GPU or,
+//! when that is not possible, on the CPU. Both paths share the same geometry.
+use crate::frame::{Frame, Shared, View};
+use crate::gpu::Gpu;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub enum Op {
+    Draw { src: Shared, rect: [i32; 4], view: View, opacity: f32 },
+    Fill { rect: [i32; 4], rgba: [u8; 4] },
+}
+
+/// Where a view puts the source: scale, centre in rotated-source pixels and that source's size.
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub k: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub sw: f32,
+    pub sh: f32,
+}
+
+pub fn placement(src: (usize, usize), rect: [i32; 4], view: View) -> Placement {
+    let (rw, rh) = (rect[2] as f32, rect[3] as f32);
+    let turned = view.rotate % 180 != 0;
+    let (sw, sh) = if turned { (src.1 as f32, src.0 as f32) } else { (src.0 as f32, src.1 as f32) };
+    let (kx, ky) = (rw / sw, rh / sh);
+    let k = if view.cover { kx.max(ky) } else { kx.min(ky) } * view.zoom.max(1.0);
+    // Visible size in rotated-source pixels, and its centre clamped inside the source.
+    let (vw, vh) = (rw / k, rh / k);
+    let clamp = |c: f32, v: f32, s: f32| if v >= s { s / 2.0 } else { (c * s).clamp(v / 2.0, s - v / 2.0) };
+    Placement { k, cx: clamp(view.cx, vw, sw), cy: clamp(view.cy, vh, sh), sw, sh }
+}
+
+pub fn paint_cpu(w: usize, h: usize, ops: &[Op]) -> Frame {
+    let mut canvas = Frame::new(w, h, [0, 0, 0, 255]);
+    for op in ops {
+        match op {
+            Op::Draw { src, rect, view, opacity } => canvas.draw(src, *rect, *view, *opacity),
+            Op::Fill { rect, rgba } => canvas.fill(*rect, *rgba),
+        }
+    }
+    canvas
+}
+
+/// Paints on the GPU if there is one and the user allows it.
+pub struct Painter {
+    gpu: Option<Arc<Gpu>>,
+    /// The GPU was tried and cannot be used.
+    broken: bool,
+    used_gpu: bool,
+}
+
+impl Painter {
+    pub fn new() -> Painter {
+        Painter { gpu: None, broken: false, used_gpu: false }
+    }
+
+    /// The GPU to use now, or None for the CPU.
+    pub fn gpu(&mut self, cpu_only: bool) -> Option<Arc<Gpu>> {
+        if cpu_only || self.broken {
+            return None;
+        }
+        if self.gpu.is_none() {
+            match Gpu::shared() {
+                Ok(g) => self.gpu = Some(g),
+                Err(e) => {
+                    eprintln!("compositing on the CPU: {e:#}");
+                    self.broken = true;
+                }
+            }
+        }
+        self.gpu.clone()
+    }
+
+    pub fn paint(&mut self, w: usize, h: usize, ops: &[Op], cpu_only: bool) -> Frame {
+        self.used_gpu = false;
+        if let Some(gpu) = self.gpu(cpu_only) {
+            match gpu.paint(w, h, ops) {
+                Ok(f) => {
+                    self.used_gpu = true;
+                    return f;
+                }
+                Err(e) => {
+                    eprintln!("GPU compositing failed, using the CPU: {e:#}");
+                    self.broken = true;
+                }
+            }
+        }
+        paint_cpu(w, h, ops)
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.used_gpu {
+            "GPU"
+        } else {
+            "CPU"
+        }
+    }
+}

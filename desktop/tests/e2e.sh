@@ -13,7 +13,8 @@ mkfifo "$work/cmd"
 CAMERA_STUDIO_SECONDS=14 target/release/camera-studio --headless "--dest.Custom RTMP=true" --out.both=true \
   --out.separate=true --virtualCamera=false --fx.background=Blur --fx.ar=Sparkle ${E2E_ARGS:-} < "$work/cmd" > "$work/app.log" 2>&1 & app=$!
 exec 3>"$work/cmd"
-sleep 1
+# The first start after a build can take a while.
+for _ in $(seq 100); do grep -q '^pair: ' "$work/app.log" && break; sleep 0.1; done
 url=$(grep -m1 '^pair: ' "$work/app.log" | cut -d' ' -f2)
 python3 tests/fake_phone.py "$url" "$work/in.h264" 11 & phone=$!
 sleep 3

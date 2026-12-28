@@ -22,7 +22,14 @@ impl Text {
                 for xx in px + x..px + x + pw as i32 {
                     if xx >= 0 && yy >= 0 && xx < w && yy < h {
                         let i = (yy as usize * dst.w + xx as usize) * 4;
-                        blend(&mut dst.data[i..i + 4], [c.r(), c.g(), c.b(), c.a()], 255);
+                        let d = &mut dst.data[i..i + 4];
+                        if d[3] == 255 {
+                            blend(d, [c.r(), c.g(), c.b(), c.a()], 255);
+                        } else if c.a() > 0 {
+                            // Transparent picture: keep the glyph colour and add up the coverage.
+                            let a = c.a() as u32 + d[3] as u32 * (255 - c.a() as u32) / 255;
+                            d.copy_from_slice(&[c.r(), c.g(), c.b(), a as u8]);
+                        }
                     }
                 }
             }

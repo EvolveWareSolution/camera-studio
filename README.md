@@ -63,7 +63,7 @@ distribution. With the other packages, reboot once so the virtual camera is load
 
 ### Linux
 
-Needs Rust 1.85 or newer; the install script installs it with [rustup](https://rustup.rs) if it is missing.
+Needs Rust 1.96 or newer; the install script installs it with [rustup](https://rustup.rs) if it is missing.
 
 ```sh
 git clone https://github.com/EvolveWareSolution/camera-studio.git
@@ -126,6 +126,8 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
 - Settings > Video > Video decoding: "Auto" decodes the phone's video on the GPU (VA-API, NVDEC or Direct3D 11)
   and falls back to the CPU. The status line shows which is in use. On Fedora, H.264 through VA-API on AMD needs
   `mesa-va-drivers-freeworld` from RPM Fusion.
+- Settings > Video > Picture processing: "Auto" puts the picture together on the GPU (Vulkan, Direct3D 12 or
+  OpenGL) and falls back to the CPU.
 - With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
   extension to show the tray icon; without it, turn this setting off.
 
