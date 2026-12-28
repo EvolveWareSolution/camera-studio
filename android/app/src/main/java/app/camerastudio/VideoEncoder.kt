@@ -15,10 +15,16 @@ class VideoEncoder(
     val height: Int,
     fps: Int,
     private val hevc: Boolean,
+    /** Set for the main camera: flip on the phone, mirroring when this says so. */
+    mirror: (() -> Boolean)? = null,
     private val rotation: () -> Int,
 ) {
     private val codec: MediaCodec
+    /** What the camera or screen draws into. */
     val surface: Surface
+    private val encoderSurface: Surface
+    private val flipper: FrameFlipper?
+    @Volatile private var mirrored = false
     @Volatile private var running = true
 
     init {
@@ -47,13 +53,27 @@ class VideoEncoder(
             }
             format.setInteger(MediaFormat.KEY_BIT_RATE, video.bitrateRange.clamp(bitrate))
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            surface = codec.createInputSurface()
+            encoderSurface = codec.createInputSurface()
             codec.start()
         } catch (e: Exception) {
             // Free the hardware encoder, or the next attempt finds none left.
             codec.release()
             throw e
         }
+        // Without OpenGL the camera feeds the encoder directly and the computer does the work.
+        flipper = mirror?.let { wanted ->
+            runCatching {
+                FrameFlipper(encoderSurface, width, height) {
+                    val turn = rotation()
+                    val mirrorNow = wanted()
+                    mirrored = mirrorNow
+                    // Mirroring the upright picture flips the sensor's other axis when held in portrait.
+                    val upsideDown = turn == 180
+                    (upsideDown != (mirrorNow && turn % 180 == 0)) to (upsideDown != (mirrorNow && turn % 180 != 0))
+                }
+            }.onFailure { android.util.Log.e("CameraStudio", "flipper", it) }.getOrNull()
+        }
+        surface = flipper?.input ?: encoderSurface
     }
 
     private val drain = thread(name = "encoder-$stream") {
@@ -78,7 +98,9 @@ class VideoEncoder(
                 }
                 val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                 if (key) data = header + data
-                link.video(stream, hevc, rotation(), key, data)
+                val turn = rotation()
+                // A half turn is already done by the flipper.
+                link.video(stream, hevc, if (flipper != null && turn == 180) 0 else turn, mirrored, key, data)
             }
         } catch (e: Exception) {
             // An encoder error must not take the whole app down.
@@ -89,8 +111,9 @@ class VideoEncoder(
     fun release() {
         running = false
         drain.join(2000)
+        flipper?.release()
         runCatching { codec.stop() }
         codec.release()
-        surface.release()
+        encoderSurface.release()
     }
 }

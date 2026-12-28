@@ -130,7 +130,9 @@ class StreamService : Service() {
         val choices = listOf(Triple(w, h, fps), Triple(w, h, 30), Triple(1920, 1080, 30), Triple(1280, 720, 30))
         for ((width, height, rate) in choices.filter { it.first <= w }.distinct()) {
             try {
-                return VideoEncoder(l, 0, width, height, rate, hevc) { rotation(cam, Session.text("image.lens") == "Front") }
+                // A quarter turn set on the computer comes after mirroring there, so leave both to it.
+                val mirror = { Session.flag("image.mirror") && Session.number("image.rotate", 0f).toInt() % 180 == 0 }
+                return VideoEncoder(l, 0, width, height, rate, hevc, mirror) { rotation(cam, Session.text("image.lens") == "Front") }
             } catch (e: Exception) {
                 android.util.Log.e("CameraStudio", "encoder ${width}x$height $rate fps", e)
             }

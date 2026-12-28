@@ -398,7 +398,8 @@ impl Engine {
     fn process(&mut self, src: &Frame, phone: bool, w: usize, h: usize) -> (Frame, View) {
         let cfg = self.app.cfg.clone();
         let mut view = View {
-            mirror: cfg.flag("image.mirror"),
+            // The phone may have mirrored its picture before sending it.
+            mirror: cfg.flag("image.mirror") && !(phone && self.app.server.phone.lock().unwrap().mirrored[0]),
             rotate: cfg.num("image.rotate") as u16,
             // The phone zooms optically/in-sensor itself.
             zoom: if phone { 1.0 } else { cfg.num("image.zoom") },

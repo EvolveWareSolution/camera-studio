@@ -3,7 +3,7 @@
 //!
 //! Frame: [type u8][length u32 BE][payload]
 //!   1 JSON control   (both directions)
-//!   2 video          [stream u8][flags u8: bit 0 = HEVC, bits 1-2 = rotation / 90][Annex-B access unit]
+//!   2 video          [stream u8][flags u8: bit 0 = HEVC, bits 1-2 = rotation / 90, bit 3 = already mirrored][Annex-B access unit]
 //!   3 audio          S16LE 48 kHz mono
 //! The first frame from the phone must be {"hello":{"token":..,"name":..}}.
 use crate::audio::Mixer;
@@ -33,6 +33,8 @@ pub struct Phone {
     pub video: [Latest; 2],
     /// Clockwise degrees needed to show each stream upright.
     pub rotation: [u16; 2],
+    /// The phone has already mirrored this stream.
+    pub mirrored: [bool; 2],
     pub outbox: VecDeque<Value>,
     /// Bumped to drop the current connection.
     pub generation: u64,
@@ -248,7 +250,11 @@ fn session(
                     }
                     2 if body.len() > 2 => {
                         let (id, hevc) = (body[0].min(1), body[1] & 1 != 0);
-                        phone.lock().unwrap().rotation[id as usize] = (body[1] >> 1 & 3) as u16 * 90;
+                        {
+                            let mut p = phone.lock().unwrap();
+                            p.rotation[id as usize] = (body[1] >> 1 & 3) as u16 * 90;
+                            p.mirrored[id as usize] = body[1] & 8 != 0;
+                        }
                         if decoders.get(&id).is_none_or(|d| d.0 != hevc) {
                             let latest = phone.lock().unwrap().video[id as usize].clone();
                             let (pipe, src) = media::decoder(hevc, latest)?;

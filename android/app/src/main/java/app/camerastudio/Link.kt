@@ -124,7 +124,7 @@ class Link(
 
     fun set(key: String, value: Any) = send(1, JSONObject().put("set", JSONObject().put(key, value)).toString().toByteArray())
 
-    fun video(stream: Int, hevc: Boolean, rotation: Int, keyFrame: Boolean, data: ByteArray) {
+    fun video(stream: Int, hevc: Boolean, rotation: Int, mirrored: Boolean, keyFrame: Boolean, data: ByteArray) {
         if (!connected) return
         // A slow network must not build up delay: drop until the next key frame.
         // Keep at most about 0.2 s of video waiting.
@@ -132,7 +132,7 @@ class Link(
             queue.removeIf { it.kind == 2 }
             needsKeyFrame = true
         }
-        val flags = (if (hevc) 1 else 0) or ((rotation / 90 and 3) shl 1)
+        val flags = (if (hevc) 1 else 0) or ((rotation / 90 and 3) shl 1) or (if (mirrored) 8 else 0)
         val body = ByteArray(data.size + 2)
         body[0] = stream.toByte()
         body[1] = flags.toByte()
