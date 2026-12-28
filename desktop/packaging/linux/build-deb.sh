@@ -25,7 +25,7 @@ Section: video
 Priority: optional
 Homepage: https://github.com/EvolveWareSolution
 Depends: $libs, $extra
-Recommends: v4l2loopback-dkms, adb, gphoto2, gstreamer1.0-pipewire, fonts-noto-core
+Recommends: v4l2loopback-dkms, adb, gphoto2, gstreamer1.0-pipewire, fonts-noto-core, mesa-va-drivers, intel-media-va-driver
 Description: Use a phone, webcam or DSLR as a studio camera
  Scenes, effects, recording, streaming and a virtual camera.
 CONTROL

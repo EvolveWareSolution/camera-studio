@@ -8,8 +8,9 @@ use std::process::Child;
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-pub type Latest = Arc<Mutex<Option<(Shared, std::time::Instant)>>>;
+pub type Latest = Arc<Mutex<Option<(Shared, Instant)>>>;
 
 /// A pipeline that is stopped when dropped.
 pub struct Pipe {
@@ -58,6 +59,7 @@ impl Drop for Pipe {
     }
 }
 
+const RGBA_APPSINK: &str = "video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 const RGBA_SINK: &str = "videoconvert n-threads=4 ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 
 fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
@@ -71,7 +73,7 @@ fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
                 let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                 if w > 0 && h > 0 && map.len() >= w * h * 4 {
                     let f = Frame { w, h, data: map[..w * h * 4].to_vec() };
-                    *latest.lock().unwrap() = Some((Arc::new(f), std::time::Instant::now()));
+                    *latest.lock().unwrap() = Some((Arc::new(f), Instant::now()));
                 }
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -80,16 +82,154 @@ fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
     Ok(())
 }
 
-/// H.264 / HEVC Annex-B coming from the phone.
-pub fn decoder(hevc: bool, latest: Latest) -> Result<(Pipe, gst_app::AppSrc)> {
-    let (caps, parse, dec) = if hevc { ("video/x-h265", "h265parse", "avdec_h265") } else { ("video/x-h264", "h264parse", "avdec_h264") };
-    let pipe = Pipe::launch(&format!(
-        "appsrc name=in is-live=true format=time do-timestamp=true max-buffers=15 max-bytes=0 leaky-type=downstream caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {dec} max-threads=2 ! {RGBA_SINK}"
-    ))?;
-    collect(&pipe, latest)?;
-    let src = pipe.src("in")?;
-    pipe.play()?;
-    Ok((pipe, src))
+/// One way of turning the phone's stream into RGBA frames.
+struct Candidate {
+    label: &'static str,
+    chain: String,
+}
+
+fn has(element: &str) -> bool {
+    gst::ElementFactory::find(element).is_some()
+}
+
+/// What this computer can try, best first. The CPU decoder is always last.
+///
+/// Each GPU decoder is tried twice: with colour conversion on the GPU as well, then
+/// with conversion on the CPU for drivers that cannot produce RGBA.
+fn candidates(hevc: bool, cpu_only: bool) -> Vec<Candidate> {
+    let c = if hevc { "h265" } else { "h264" };
+    let cpu_colour = "video/x-raw ! videoconvert n-threads=4";
+    let mut list = Vec::new();
+    let mut add = |label, needs: &[&str], chain: String| {
+        if !cpu_only && needs.iter().all(|e| has(e)) {
+            list.push(Candidate { label, chain });
+        }
+    };
+    #[cfg(not(windows))]
+    {
+        let va = format!("va{c}dec");
+        add("VA-API", &[&va, "vapostproc"], format!("{va} ! vapostproc"));
+        add("VA-API, CPU colour", &[&va], format!("{va} ! {cpu_colour}"));
+    }
+    #[cfg(windows)]
+    {
+        let dx = format!("d3d11{c}dec");
+        add(
+            "Direct3D 11",
+            &[&dx, "d3d11convert", "d3d11download"],
+            format!("{dx} ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=RGBA ! d3d11download"),
+        );
+        add("Direct3D 11, CPU colour", &[&dx, "d3d11download"], format!("{dx} ! d3d11download ! {cpu_colour}"));
+    }
+    let nv = format!("nv{c}dec");
+    add(
+        "NVDEC",
+        &[&nv, "cudaconvert", "cudadownload"],
+        format!("{nv} ! cudaconvert ! video/x-raw(memory:CUDAMemory),format=RGBA ! cudadownload"),
+    );
+    add("NVDEC, CPU colour", &[&nv], format!("{nv} ! {cpu_colour}"));
+    list.push(Candidate { label: "CPU", chain: format!("avdec_{c} max-threads=2 ! videoconvert n-threads=4") });
+    list
+}
+
+/// True for an access unit a fresh decoder can start from (it carries the parameter sets).
+fn starts_stream(hevc: bool, data: &[u8]) -> bool {
+    data[..data.len().min(512)].windows(4).any(|w| {
+        w[..3] == [0, 0, 1] && if hevc { matches!(w[3] >> 1 & 0x3f, 32 | 33) } else { w[3] & 0x1f == 7 }
+    })
+}
+
+/// How long a decoder may take input without giving a picture before it counts as broken.
+const STALL: Duration = Duration::from_secs(3);
+const STALL_PACKETS: u32 = 30;
+
+/// Decoder for the H.264 / HEVC Annex-B stream from the phone. A GPU decoder that
+/// fails to start, reports an error or stays silent is replaced by the next one.
+pub struct Decoder {
+    pub hevc: bool,
+    pub cpu_only: bool,
+    list: Vec<Candidate>,
+    at: usize,
+    pipe: Pipe,
+    src: gst_app::AppSrc,
+    latest: Latest,
+    seen: Option<Instant>,
+    unanswered: u32,
+    since: Instant,
+    wait_start: bool,
+}
+
+impl Decoder {
+    pub fn new(hevc: bool, cpu_only: bool, latest: Latest) -> Result<Decoder> {
+        Decoder::with(hevc, cpu_only, candidates(hevc, cpu_only), latest)
+    }
+
+    fn with(hevc: bool, cpu_only: bool, list: Vec<Candidate>, latest: Latest) -> Result<Decoder> {
+        let (at, pipe, src) = open(hevc, &list, 0, &latest)?;
+        let seen = latest.lock().unwrap().as_ref().map(|f| f.1);
+        Ok(Decoder { hevc, cpu_only, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true })
+    }
+
+    /// Name of the decoder in use, for the status line.
+    pub fn label(&self) -> &'static str {
+        self.list[self.at].label
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Result<()> {
+        let newest = self.latest.lock().unwrap().as_ref().map(|f| f.1);
+        if newest != self.seen {
+            (self.seen, self.unanswered, self.since) = (newest, 0, Instant::now());
+        }
+        let error = self.pipe.error();
+        let stalled = self.unanswered >= STALL_PACKETS && self.since.elapsed() >= STALL;
+        let last = self.at + 1 == self.list.len();
+        // The last decoder has no replacement; it is only restarted after an error.
+        if error.is_some() || (stalled && !last) {
+            let reason = error.unwrap_or_else(|| "no picture".into());
+            eprintln!("video decoder {} failed: {reason}", self.label());
+            let next = if last { self.at } else { self.at + 1 };
+            (self.at, self.pipe, self.src) = open(self.hevc, &self.list, next, &self.latest)?;
+            (self.unanswered, self.since, self.wait_start) = (0, Instant::now(), true);
+        }
+        if self.wait_start {
+            if !starts_stream(self.hevc, data) {
+                return Ok(());
+            }
+            (self.wait_start, self.since) = (false, Instant::now());
+        }
+        let _ = self.src.push_buffer(gst::Buffer::from_slice(data.to_vec()));
+        self.unanswered += 1;
+        Ok(())
+    }
+}
+
+/// Start the first candidate from `from` on that can be launched.
+fn open(hevc: bool, list: &[Candidate], from: usize, latest: &Latest) -> Result<(usize, Pipe, gst_app::AppSrc)> {
+    let (caps, parse) = if hevc { ("video/x-h265", "h265parse") } else { ("video/x-h264", "h264parse") };
+    let mut failure = anyhow!("no video decoder");
+    for (i, c) in list.iter().enumerate().skip(from) {
+        let start = || -> Result<(Pipe, gst_app::AppSrc)> {
+            let pipe = Pipe::launch(&format!(
+                "appsrc name=in is-live=true format=time do-timestamp=true max-buffers=15 max-bytes=0 leaky-type=downstream caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {} ! {RGBA_APPSINK}",
+                c.chain
+            ))?;
+            collect(&pipe, latest.clone())?;
+            let src = pipe.src("in")?;
+            pipe.play()?;
+            Ok((pipe, src))
+        };
+        match start() {
+            Ok((pipe, src)) => {
+                eprintln!("video decoder: {}", c.label);
+                return Ok((i, pipe, src));
+            }
+            Err(e) => {
+                eprintln!("video decoder {} did not start: {e:#}", c.label);
+                failure = e;
+            }
+        }
+    }
+    Err(failure)
 }
 
 /// Keeps the Wayland portal session's file descriptor open.
@@ -188,4 +328,73 @@ async fn portal() -> Result<(u32, std::os::fd::OwnedFd)> {
     let node = streams.streams().first().context("no screen selected")?.pipe_wire_node_id();
     let fd = cast.open_pipe_wire_remote(&session).await?;
     Ok((node, fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two seconds of real H.264 with a key frame every second.
+    fn sample() -> Vec<Vec<u8>> {
+        let pipe = Pipe::launch(
+            "videotestsrc num-buffers=60 ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! x264enc tune=zerolatency key-int-max=30 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false",
+        )
+        .unwrap();
+        let sink = pipe.sink("out").unwrap();
+        pipe.play().unwrap();
+        std::iter::from_fn(|| sink.pull_sample().ok())
+            .map(|s| s.buffer().unwrap().map_readable().unwrap().to_vec())
+            .collect()
+    }
+
+    fn missing() -> bool {
+        gst::init().unwrap();
+        ["x264enc", "h264parse", "avdec_h264", "videotestsrc", "identity"].iter().any(|e| !has(e))
+    }
+
+    /// A decoder behind `broken` must be replaced by the working one.
+    fn falls_back(broken: &str) {
+        if missing() {
+            return;
+        }
+        let units = sample();
+        let list = vec![
+            Candidate { label: "broken", chain: format!("{broken} ! avdec_h264 ! videoconvert") },
+            candidates(false, true).remove(0),
+        ];
+        let latest = Latest::default();
+        let mut d = Decoder::with(false, false, list, latest.clone()).unwrap();
+        let mut switched = false;
+        for unit in units.iter().cycle().take(240) {
+            d.push(unit).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            if !switched && d.label() == "CPU" {
+                // Only count pictures from the replacement.
+                (switched, *latest.lock().unwrap()) = (true, None);
+            } else if switched && latest.lock().unwrap().is_some() {
+                break;
+            }
+        }
+        assert_eq!(d.label(), "CPU");
+        let got = latest.lock().unwrap().clone().expect("no picture after the fallback");
+        assert_eq!((got.0.w, got.0.h), (320, 240));
+    }
+
+    #[test]
+    fn replaces_a_decoder_that_reports_an_error() {
+        falls_back("identity error-after=5");
+    }
+
+    #[test]
+    fn replaces_a_silent_decoder() {
+        falls_back("identity drop-probability=1.0");
+    }
+
+    #[test]
+    fn finds_parameter_sets() {
+        assert!(starts_stream(false, &[0, 0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 1]));
+        assert!(!starts_stream(false, &[0, 0, 0, 1, 0x41, 1, 2, 3]));
+        assert!(starts_stream(true, &[0, 0, 0, 1, 0x40, 1]));
+        assert!(!starts_stream(true, &[0, 0, 0, 1, 0x02, 1]));
+    }
 }

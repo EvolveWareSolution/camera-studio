@@ -16,6 +16,8 @@ Requires:       gstreamer1-plugins-ugly
 Requires:       gstreamer1-plugin-libav pulseaudio-utils
 Recommends:     akmod-v4l2loopback pipewire-gstreamer gstreamer1-plugins-bad-freeworld
 Recommends:     android-tools gphoto2
+# GPU video decoding.
+Recommends:     mesa-va-drivers libva-intel-media-driver
 
 %description
 Scenes, effects, recording, streaming and a virtual camera.

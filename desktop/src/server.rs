@@ -8,11 +8,9 @@
 //! The first frame from the phone must be {"hello":{"token":..,"name":..}}.
 use crate::audio::Mixer;
 use crate::config::{config_dir, write_private, Config};
-use crate::media::{self, Latest, Pipe};
+use crate::media::{self, Latest};
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
-use gstreamer as gst;
-use gstreamer_app as gst_app;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -35,6 +33,8 @@ pub struct Phone {
     pub rotation: [u16; 2],
     /// The phone has already mirrored this stream.
     pub mirrored: [bool; 2],
+    /// Video decoder in use for each stream.
+    pub decoder: [Option<&'static str>; 2],
     pub outbox: VecDeque<Value>,
     /// Bumped to drop the current connection.
     pub generation: u64,
@@ -194,7 +194,7 @@ fn session(
     let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(tls)?, sock);
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
-    let mut decoders: HashMap<u8, (bool, Pipe, gst_app::AppSrc)> = HashMap::new();
+    let mut decoders: HashMap<u8, media::Decoder> = HashMap::new();
     let mut mine = None; // generation once authenticated
     let started = std::time::Instant::now();
     let mut last_rx = std::time::Instant::now();
@@ -255,12 +255,16 @@ fn session(
                             p.rotation[id as usize] = (body[1] >> 1 & 3) as u16 * 90;
                             p.mirrored[id as usize] = body[1] & 8 != 0;
                         }
-                        if decoders.get(&id).is_none_or(|d| d.0 != hevc) {
+                        let cpu_only = cfg.text("video.decoder") == "CPU";
+                        if decoders.get(&id).is_none_or(|d| d.hevc != hevc || d.cpu_only != cpu_only) {
+                            // Free the old hardware decoder first; some GPUs allow only a few.
+                            decoders.remove(&id);
                             let latest = phone.lock().unwrap().video[id as usize].clone();
-                            let (pipe, src) = media::decoder(hevc, latest)?;
-                            decoders.insert(id, (hevc, pipe, src));
+                            decoders.insert(id, media::Decoder::new(hevc, cpu_only, latest)?);
                         }
-                        let _ = decoders[&id].2.push_buffer(gst::Buffer::from_slice(body[2..].to_vec()));
+                        let d = decoders.get_mut(&id).unwrap();
+                        d.push(&body[2..])?;
+                        phone.lock().unwrap().decoder[id as usize] = Some(d.label());
                     }
                     3 => Mixer::push_phone(&audio, &body),
                     _ => bail!("unknown frame type {kind}"),
@@ -283,6 +287,7 @@ fn session(
         let mut p = phone.lock().unwrap();
         if p.generation == g {
             p.connected = None;
+            p.decoder = [None; 2];
             for v in &p.video {
                 *v.lock().unwrap() = None;
             }

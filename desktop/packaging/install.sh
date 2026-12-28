@@ -55,16 +55,16 @@ package_lists() {
   case $family in
     debian)
       read -r -d '' -a REQUIRED < <(cat packaging/build-deps.txt packaging/runtime-deps.txt) || true
-      OPTIONAL=("linux-headers-$(uname -r)") ;;
+      OPTIONAL=("linux-headers-$(uname -r)" mesa-va-drivers "intel-media-va-driver|i965-va-driver") ;;
     arch)
       # Headers must match the installed kernel (linux, linux-lts, linux-zen, ...).
       local kernel=linux f
       f="/usr/lib/modules/$(uname -r)/pkgbase"
       [ ! -r "$f" ] || kernel="$(cat "$f")"
       REQUIRED=(base-devel pkgconf qt6-base qt6-declarative qt6-svg
-        gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav
+        gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va gst-plugins-ugly gst-libav
         systemd-libs hidapi libpulse)
-      OPTIONAL=("$kernel-headers" v4l2loopback-dkms gst-plugin-pipewire android-tools gphoto2 noto-fonts) ;;
+      OPTIONAL=("$kernel-headers" v4l2loopback-dkms gst-plugin-pipewire android-tools gphoto2 noto-fonts intel-media-driver) ;;
     rpm)
       REQUIRED=(gcc gcc-c++ make "pkgconf-pkg-config|pkgconf"
         qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg
@@ -75,6 +75,7 @@ package_lists() {
       OPTIONAL=(gstreamer1-plugins-bad-freeworld pipewire-gstreamer
         akmod-v4l2loopback "kernel-devel-$(uname -r)|kernel-devel"
         android-tools gphoto2 pulseaudio-utils
+        mesa-va-drivers "libva-intel-media-driver|intel-media-driver"
         "google-noto-sans-arabic-fonts|google-noto-sans-arabic-vf-fonts") ;;
   esac
 }

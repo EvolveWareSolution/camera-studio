@@ -123,6 +123,9 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
 - Drag overlays on the preview to move them. Right-click a scene to delete it.
 - Layers of kind `camera` take `0` (first source) or `1` (second source).
 - Ctrl+R record, Ctrl+M mute.
+- Settings > Video > Video decoding: "Auto" decodes the phone's video on the GPU (VA-API, NVDEC or Direct3D 11)
+  and falls back to the CPU. The status line shows which is in use. On Fedora, H.264 through VA-API on AMD needs
+  `mesa-va-drivers-freeworld` from RPM Fusion.
 - With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
   extension to show the tray icon; without it, turn this setting off.
 

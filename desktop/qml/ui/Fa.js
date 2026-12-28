@@ -129,6 +129,8 @@ var words = {
  "Resolution": "وضوح",
  "Frame rate": "نرخ فریم",
  "Codec": "کدک",
+ "Auto": "خودکار",
+ "Video decoding": "رمزگشایی ویدیو",
  "Hardware encoding": "کدگذاری سخت‌افزاری",
  "Format": "قالب",
  "Quality": "کیفیت",

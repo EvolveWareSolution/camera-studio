@@ -578,12 +578,18 @@ impl Engine {
             }
         }
 
-        let connected = app.server.phone.lock().unwrap().connected.clone();
+        let (connected, decoder) = {
+            let p = app.server.phone.lock().unwrap();
+            (p.connected.clone(), p.decoder[0])
+        };
         let live = !self.streams.is_empty();
         let mut state = if live { "Live" } else if self.records.is_empty() { "Ready" } else { "Recording" }.to_string();
         state = format!("{state}, {}p {} fps", h, fps_of(&cfg));
         if let Some(n) = connected {
             state = format!("{state} · {n}");
+        }
+        if let Some(d) = decoder {
+            state = format!("{state} · decode: {d}");
         }
         let anything = !cameras.is_empty() || layers.iter().any(|l| l.visible && l.kind != "camera" && l.kind != "screen") || self.sources.contains_key("screen");
         let mut v = app.view.lock().unwrap();
