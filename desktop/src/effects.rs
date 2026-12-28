@@ -37,39 +37,25 @@ impl Analyzer {
         std::thread::spawn(move || {
             let mut seg = None;
             let mut face = None;
-            let mut gpu_seg = GpuSeg::Untried;
+            let mut gpu_seg = GpuNet::Untried;
+            let mut gpu_face = GpuNet::Untried;
             while let Ok((frame, want_mask, want_face, cpu_only)) = rx.recv() {
                 if want_face {
-                    if face.is_none() {
-                        face = load_face().map_err(|e| eprintln!("face model: {e:#}")).ok();
+                    let load = |g| Net::load_tflite(g, &model_path("face_detection_short_range.tflite"));
+                    let mut found = gpu_face.run("face detection", cpu_only, load, || face_input(&frame)).map(|o| face_from_gpu(&o, &frame));
+                    if found.is_none() {
+                        if face.is_none() {
+                            face = load_face().map_err(|e| eprintln!("face model: {e:#}")).ok();
+                        }
+                        found = face.as_ref().map(|m| detect(m, &frame).unwrap_or(None));
                     }
-                    if let Some(m) = &face {
-                        let f = detect(m, &frame).unwrap_or(None);
+                    if let Some(f) = found {
                         out.lock().unwrap().face = f;
                     }
                 }
                 if want_mask {
-                    let mut mask = None;
-                    if !cpu_only {
-                        if let GpuSeg::Untried = gpu_seg {
-                            gpu_seg = match Gpu::shared().and_then(|g| Net::load(g, &model_path("u2netp.onnx"), 3, SEG)) {
-                                Ok(n) => GpuSeg::Ready(Box::new(n)),
-                                Err(e) => {
-                                    eprintln!("segmentation on the CPU: {e:#}");
-                                    GpuSeg::Broken
-                                }
-                            };
-                        }
-                        if let GpuSeg::Ready(net) = &gpu_seg {
-                            match net.run(&seg_input(&frame)) {
-                                Ok(out) => mask = Some(normalize(&out)),
-                                Err(e) => {
-                                    eprintln!("GPU segmentation failed, using the CPU: {e:#}");
-                                    gpu_seg = GpuSeg::Broken;
-                                }
-                            }
-                        }
-                    }
+                    let load = |g| Net::load(g, &model_path("u2netp.onnx"), 3, SEG);
+                    let mut mask = gpu_seg.run("segmentation", cpu_only, load, || seg_input(&frame)).map(|o| normalize(&o[0]));
                     if mask.is_none() {
                         if seg.is_none() {
                             seg = load_seg().map_err(|e| eprintln!("segmentation model: {e:#}")).ok();
@@ -99,10 +85,38 @@ impl Analyzer {
 
 type Onnx = Arc<TypedRunnableModel>;
 
-enum GpuSeg {
+/// A model on the GPU, loaded when first needed and given up after a failure.
+enum GpuNet {
     Untried,
     Ready(Box<Net>),
     Broken,
+}
+
+impl GpuNet {
+    /// None: run the model on the CPU.
+    fn run(&mut self, what: &str, cpu_only: bool, load: impl FnOnce(Arc<Gpu>) -> anyhow::Result<Net>, input: impl FnOnce() -> Vec<f32>) -> Option<Vec<Vec<f32>>> {
+        if cpu_only {
+            return None;
+        }
+        if let GpuNet::Untried = self {
+            *self = match Gpu::shared().and_then(load) {
+                Ok(n) => GpuNet::Ready(Box::new(n)),
+                Err(e) => {
+                    eprintln!("{what} on the CPU: {e:#}");
+                    GpuNet::Broken
+                }
+            };
+        }
+        let GpuNet::Ready(net) = self else { return None };
+        match net.run(&input()) {
+            Ok(out) => Some(out),
+            Err(e) => {
+                eprintln!("GPU {what} failed, using the CPU: {e:#}");
+                *self = GpuNet::Broken;
+                None
+            }
+        }
+    }
 }
 
 pub fn model_path(name: &str) -> std::path::PathBuf {
@@ -168,25 +182,48 @@ fn anchors() -> Vec<(f32, f32)> {
     a
 }
 
-fn detect(m: &Onnx, f: &Frame) -> TractResult<Option<Face>> {
-    // Letterbox into the square model input.
+/// The picture letterboxed into the square input of the face model.
+fn face_square(f: &Frame) -> Frame {
     let mut sq = Frame::new(128, 128, [0, 0, 0, 255]);
     sq.draw(f, [0, 0, 128, 128], View { cover: false, ..View::default() }, 1.0);
+    sq
+}
+
+/// The same as 3 x 128 x 128 in -1..1, for the GPU.
+fn face_input(f: &Frame) -> Vec<f32> {
+    let sq = face_square(f);
+    (0..3).flat_map(|c| (0..128 * 128).map(move |i| (c, i))).map(|(c, i)| sq.data[i * 4 + c] as f32 / 127.5 - 1.0).collect()
+}
+
+/// The GPU gives boxes and scores per grid (16x16, then 8x8), in the order of the
+/// anchors: first all boxes, then all scores.
+fn face_from_gpu(out: &[Vec<f32>], f: &Frame) -> Option<Face> {
+    let [b16, b8, s16, s8] = out else { return None };
+    decode(&[&s16[..], s8].concat(), &[&b16[..], b8].concat(), f)
+}
+
+fn detect(m: &Onnx, f: &Frame) -> TractResult<Option<Face>> {
+    let sq = face_square(f);
     let t: Tensor = tract_ndarray::Array4::from_shape_fn((1, 128, 128, 3), |(_, y, x, c)| sq.px(x, y)[c] as f32 / 127.5 - 1.0).into();
     let out = m.run(tvec!(t.into()))?;
-    let boxes = out[0].to_plain_array_view::<f32>()?.to_owned();
-    let scores = out[1].to_plain_array_view::<f32>()?.to_owned();
+    let boxes: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
+    let scores: Vec<f32> = out[1].to_plain_array_view::<f32>()?.iter().copied().collect();
+    Ok(decode(&scores, &boxes, f))
+}
+
+/// The best face, from one score and 16 box values per anchor.
+fn decode(scores: &[f32], boxes: &[f32], f: &Frame) -> Option<Face> {
     let (best, score) = scores.iter().enumerate().fold((0, f32::MIN), |b, (i, &s)| if s > b.1 { (i, s) } else { b });
     if score < 0.5 {
-        return Ok(None); // logit 0.5 is about 62 % confidence
+        return None; // logit 0.5 is about 62 % confidence
     }
-    let v = |i: usize| boxes[[0, best, i]] / 128.0;
+    let v = |i: usize| boxes[best * 16 + i] / 128.0;
     let (ax, ay) = anchors()[best];
     let side = f.w.max(f.h) as f32;
     let (ox, oy) = ((1.0 - f.w as f32 / side) / 2.0, (1.0 - f.h as f32 / side) / 2.0);
     let un = |x: f32, y: f32| ((x - ox) * side / f.w as f32, (y - oy) * side / f.h as f32);
     let (cx, cy) = un(ax + v(0), ay + v(1));
-    Ok(Some(Face { cx, cy, w: v(2) * side / f.w as f32, eyes: [un(ax + v(4), ay + v(5)), un(ax + v(6), ay + v(7))] }))
+    Some(Face { cx, cy, w: v(2) * side / f.w as f32, eyes: [un(ax + v(4), ay + v(5)), un(ax + v(6), ay + v(7))] })
 }
 
 pub struct Grade {
@@ -375,7 +412,7 @@ mod tests {
         let tract = load_seg().unwrap();
         for f in [crate::gpu::tests::picture(SEG, SEG, 255), crate::gpu::tests::picture(640, 360, 255)] {
             let start = std::time::Instant::now();
-            let got = normalize(&net.run(&seg_input(&f)).unwrap());
+            let got = normalize(&net.run(&seg_input(&f)).unwrap()[0]);
             let gpu_time = start.elapsed();
             let start = std::time::Instant::now();
             let want = segment(&tract, &f).unwrap();
@@ -383,6 +420,29 @@ mod tests {
             let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert_eq!(got.len(), want.len());
             assert!(worst < 0.02, "worst difference {worst}");
+        }
+    }
+    #[test]
+    fn gpu_face_detection_matches_tract() {
+        let Some(gpu) = crate::gpu::tests::gpu() else { return };
+        let net = Net::load_tflite(gpu, &model_path("face_detection_short_range.tflite")).unwrap();
+        let tract = load_face().unwrap();
+        for f in [crate::gpu::tests::picture(128, 128, 255), crate::gpu::tests::picture(640, 360, 255)] {
+            let start = std::time::Instant::now();
+            let got = net.run(&face_input(&f)).unwrap();
+            let gpu_time = start.elapsed();
+            let sq = face_square(&f);
+            let t: Tensor = tract_ndarray::Array4::from_shape_fn((1, 128, 128, 3), |(_, y, x, c)| sq.px(x, y)[c] as f32 / 127.5 - 1.0).into();
+            let start = std::time::Instant::now();
+            let out = tract.run(tvec!(t.into())).unwrap();
+            println!("GPU {gpu_time:?}, CPU {:?}", start.elapsed());
+            let [b16, b8, s16, s8] = got.as_slice() else { panic!("four outputs expected") };
+            for (got, want) in [([&b16[..], b8].concat(), &out[0]), ([&s16[..], s8].concat(), &out[1])] {
+                let want = want.to_plain_array_view::<f32>().unwrap();
+                assert_eq!(got.len(), want.len());
+                let worst = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs() / (1.0 + b.abs())).fold(0.0, f32::max);
+                assert!(worst < 0.02, "worst difference {worst}");
+            }
         }
     }
     /// Run with CAMERA_STUDIO_TEST_PHOTO=portrait.png cargo test -- --ignored --nocapture

@@ -1,11 +1,13 @@
-//! Runs the person segmentation model (u2netp) with wgpu compute shaders. The model
-//! needs only a handful of operations, so no inference library is required. Tensors
+//! Runs the person segmentation (u2netp) and face detection (BlazeFace) models with
+//! wgpu compute shaders. They need only a handful of operations, so no inference
+//! library is required. Tensors
 //! are stored as planes of four channels, the natural size for a GPU.
 use crate::gpu::{bytes, Gpu};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tract_onnx::pb::{GraphProto, NodeProto, TensorProto};
+use tract_tflite::tflite;
 use wgpu::util::DeviceExt;
 
 const CONV: &str = r#"
@@ -34,6 +36,32 @@ struct P { in_w: u32, in_h: u32, out_w: u32, out_h: u32, in_g: u32, out_g: u32, 
         }
     }
     dst[(og * p.out_h + id.y) * p.out_w + id.x] = sum;
+}
+"#;
+
+/// Each channel has its own filter.
+const DEPTHWISE: &str = r#"
+struct P { in_w: u32, in_h: u32, out_w: u32, out_h: u32, in_g: u32, out_g: u32, kernel: u32, stride: u32, pad: u32, dilation: u32, pad0: u32, pad1: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> src: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> dst: array<vec4f>;
+@group(0) @binding(3) var<storage, read> weights: array<vec4f>;
+@group(0) @binding(4) var<storage, read> bias: array<vec4f>;
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= p.out_w || id.y >= p.out_h { return; }
+    let g = id.z;
+    var sum = bias[g];
+    for (var ky = 0u; ky < p.kernel; ky++) {
+        let y = i32(id.y * p.stride + ky * p.dilation) - i32(p.pad);
+        if y < 0 || y >= i32(p.in_h) { continue; }
+        for (var kx = 0u; kx < p.kernel; kx++) {
+            let x = i32(id.x * p.stride + kx * p.dilation) - i32(p.pad);
+            if x < 0 || x >= i32(p.in_w) { continue; }
+            sum += weights[(g * p.kernel + ky) * p.kernel + kx] * src[(g * p.in_h + u32(y)) * p.in_w + u32(x)];
+        }
+    }
+    dst[(g * p.out_h + id.y) * p.out_w + id.x] = sum;
 }
 "#;
 
@@ -120,6 +148,7 @@ impl Tensor {
 enum Step {
     Dispatch { pipeline: usize, bind: wgpu::BindGroup, x: u32, y: u32, z: u32 },
     Copy { from: Arc<wgpu::Buffer>, to: Arc<wgpu::Buffer>, offset: u64, size: u64 },
+    Clear(Arc<wgpu::Buffer>),
 }
 
 /// The model laid out as a fixed list of GPU commands.
@@ -128,7 +157,7 @@ pub struct Net {
     pipelines: Vec<wgpu::ComputePipeline>,
     steps: Vec<Step>,
     input: Tensor,
-    output: Tensor,
+    outputs: Vec<Tensor>,
     readback: wgpu::Buffer,
 }
 
@@ -140,6 +169,7 @@ const P_RELU: usize = 3;
 const P_SIGMOID: usize = 4;
 const P_ADD: usize = 5;
 const P_CHANNEL: usize = 6;
+const P_DEPTHWISE: usize = 7;
 
 fn ints(t: &TensorProto) -> Vec<i64> {
     if !t.int64_data.is_empty() {
@@ -176,6 +206,17 @@ fn needed(graph: &GraphProto) -> HashSet<&str> {
     wanted
 }
 
+fn pipelines(device: &wgpu::Device) -> Vec<wgpu::ComputePipeline> {
+    let shader = |source: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
+    let (conv, spatial, point, channel, depthwise) = (shader(CONV), shader(SPATIAL), shader(POINT), shader(CHANNEL), shader(DEPTHWISE));
+    [(&conv, "main"), (&spatial, "pool"), (&spatial, "resize"), (&point, "relu"), (&point, "sigmoid"), (&point, "add"), (&channel, "main"), (&depthwise, "main")]
+        .map(|(module, entry)| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
+        })
+        .into_iter()
+        .collect()
+}
+
 impl Net {
     /// Lay out the ONNX graph for a `channels` x `side` x `side` input.
     pub fn load(gpu: Arc<Gpu>, path: &std::path::Path, channels: usize, side: usize) -> Result<Net> {
@@ -183,14 +224,7 @@ impl Net {
         let model = tract_onnx::onnx().proto_model_for_path(path).map_err(|e| anyhow::anyhow!("{e:#}"))?;
         let graph = model.graph.context("no graph")?;
         let device = &gpu.device;
-        let shader = |source: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
-        let (conv, spatial, point, channel) = (shader(CONV), shader(SPATIAL), shader(POINT), shader(CHANNEL));
-        let pipelines = [(&conv, "main"), (&spatial, "pool"), (&spatial, "resize"), (&point, "relu"), (&point, "sigmoid"), (&point, "add"), (&channel, "main")]
-            .map(|(module, entry)| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
+        let pipelines = pipelines(device);
 
         let constants: HashMap<&str, &TensorProto> = graph.initializer.iter().map(|t| (t.name.as_str(), t)).collect();
         // Small integer values used to compute resize targets.
@@ -373,13 +407,188 @@ impl Net {
         }
 
         let output = tensors.get(&graph.output.first().context("no output")?.name).context("output was not computed")?.clone();
-        let readback = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: output.size(), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        gpu.usable()?;
-        Ok(Net { gpu, pipelines, steps, input, output, readback })
+        Net::finish(gpu, pipelines, steps, input, vec![output])
     }
 
-    /// `values`: channels x height x width. Returns the first channel of the output.
-    pub fn run(&self, values: &[f32]) -> Result<Vec<f32>> {
+    fn finish(gpu: Arc<Gpu>, pipelines: Vec<wgpu::ComputePipeline>, steps: Vec<Step>, input: Tensor, outputs: Vec<Tensor>) -> Result<Net> {
+        let size = outputs.iter().map(Tensor::size).sum();
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        gpu.usable()?;
+        Ok(Net { gpu, pipelines, steps, input, outputs, readback })
+    }
+
+    /// Lay out a TensorFlow Lite model. The outputs are what the reshapes at its end
+    /// would read: one tensor per detection head, still as a picture.
+    pub fn load_tflite(gpu: Arc<Gpu>, path: &std::path::Path) -> Result<Net> {
+        use tflite::BuiltinOperator as Kind;
+        let file = std::fs::read(path).with_context(|| format!("{}", path.display()))?;
+        let model = tflite::root_as_model(&file).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let codes = model.operator_codes().context("no operators")?;
+        let graph = model.subgraphs().context("no graph")?.get(0);
+        let infos = graph.tensors().context("no tensors")?;
+        let buffers = model.buffers().context("no buffers")?;
+        let device = &gpu.device;
+        let pipelines = pipelines(device);
+
+        // NHWC, with a batch of one.
+        let shape = |i: i32| -> Result<Vec<usize>> { Ok(infos.get(i as usize).shape().context("no shape")?.iter().map(|d| d as usize).collect()) };
+        let raw = |i: i32| -> Result<&[u8]> { Ok(buffers.get(infos.get(i as usize).buffer() as usize).data().context("not a constant")?.bytes()) };
+        let make = |c: usize, h: usize, w: usize| {
+            let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+            let buffer = Arc::new(device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (c.div_ceil(4) * h * w * 16) as u64, usage, mapped_at_creation: false }));
+            Tensor { buffer, c, h, w }
+        };
+        let storage = |data: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: wgpu::BufferUsages::STORAGE });
+        let bind = |pipeline: usize, entries: &[(u32, &wgpu::Buffer)]| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipelines[pipeline].get_bind_group_layout(0),
+                entries: &entries.iter().map(|(binding, b)| wgpu::BindGroupEntry { binding: *binding, resource: b.as_entire_binding() }).collect::<Vec<_>>(),
+            })
+        };
+        let point = |pipeline: usize, t: &Tensor, entries: &[(u32, &wgpu::Buffer)]| Step::Dispatch { pipeline, bind: bind(pipeline, entries), x: ((t.size() / 16) as u32).div_ceil(64), y: 1, z: 1 };
+
+        let at = graph.inputs().context("no input")?.get(0);
+        let &[1, ih, iw, ic] = shape(at)?.as_slice() else { bail!("unexpected input shape") };
+        let input = make(ic, ih, iw);
+        let mut tensors: HashMap<i32, Tensor> = HashMap::from([(at, input.clone())]);
+        // Half precision constants, expanded once here.
+        let mut constants: HashMap<i32, Vec<f32>> = HashMap::new();
+        let mut reshaped: HashMap<i32, Tensor> = HashMap::new();
+        let mut joined: HashMap<i32, Vec<Tensor>> = HashMap::new();
+        let mut steps = Vec::new();
+
+        for op in graph.operators().context("no operators")? {
+            let code = codes.get(op.opcode_index() as usize);
+            let kind = Kind(code.builtin_code().0.max(code.deprecated_builtin_code() as i32));
+            let inputs: Vec<i32> = op.inputs().context("no inputs")?.iter().collect();
+            let out = op.outputs().context("no outputs")?.get(0);
+            let tensor = |k: usize| tensors.get(&inputs[k]).cloned().with_context(|| format!("unknown tensor {}", inputs[k]));
+            match kind {
+                Kind::DEQUANTIZE => {
+                    ensure!(infos.get(inputs[0] as usize).type_() == tflite::TensorType::FLOAT16, "unsupported constant");
+                    constants.insert(out, raw(inputs[0])?.chunks_exact(2).map(|b| half(u16::from_le_bytes([b[0], b[1]]))).collect());
+                }
+                Kind::RESHAPE => {
+                    reshaped.insert(out, tensor(0)?);
+                }
+                Kind::CONCATENATION => {
+                    let parts = inputs.iter().map(|i| reshaped.get(i).cloned().context("unsupported concatenation")).collect::<Result<Vec<_>>>()?;
+                    joined.insert(out, parts);
+                }
+                Kind::CONV_2D | Kind::DEPTHWISE_CONV_2D => {
+                    let a = tensor(0)?;
+                    let depthwise = kind == Kind::DEPTHWISE_CONV_2D;
+                    let (same, stride, activation) = if depthwise {
+                        let o = op.builtin_options_as_depthwise_conv_2_doptions().context("no options")?;
+                        ensure!(o.depth_multiplier() == 1 && o.stride_w() == o.stride_h(), "unsupported convolution");
+                        (o.padding() == tflite::Padding::SAME, o.stride_w() as usize, o.fused_activation_function())
+                    } else {
+                        let o = op.builtin_options_as_conv_2_doptions().context("no options")?;
+                        ensure!(o.stride_w() == o.stride_h(), "uneven strides are not supported");
+                        (o.padding() == tflite::Padding::SAME, o.stride_w() as usize, o.fused_activation_function())
+                    };
+                    let &[n0, k, k2, n3] = shape(inputs[1])?.as_slice() else { bail!("not a 2D convolution") };
+                    let oc = if depthwise { n3 } else { n0 };
+                    ensure!(k == k2 && a.c == if depthwise { oc } else { n3 }, "unsupported convolution");
+                    let size = |len: usize| if same { len.div_ceil(stride) } else { (len - k) / stride + 1 };
+                    let (w, h) = (size(a.w), size(a.h));
+                    // "Same" padding puts the smaller half first.
+                    let pad = if same { ((w - 1) * stride + k).saturating_sub(a.w) / 2 } else { 0 };
+                    let (ig, og) = (a.c.div_ceil(4), oc.div_ceil(4));
+                    let values = constants.get(&inputs[1]).context("convolution without weights")?;
+                    let packed = if depthwise {
+                        let mut packed = vec![0.0f32; og * k * k * 4];
+                        for c in 0..oc {
+                            for q in 0..k * k {
+                                packed[(c / 4 * k * k + q) * 4 + c % 4] = values[q * oc + c];
+                            }
+                        }
+                        packed
+                    } else {
+                        let mut packed = vec![0.0f32; og * k * k * ig * 16];
+                        for o in 0..oc {
+                            for q in 0..k * k {
+                                for c in 0..a.c {
+                                    packed[((o / 4 * k * k + q) * ig + c / 4) * 16 + (c % 4) * 4 + o % 4] = values[(o * k * k + q) * a.c + c];
+                                }
+                            }
+                        }
+                        packed
+                    };
+                    let mut bias = vec![0.0f32; og * 4];
+                    if let Some(name) = inputs.get(2) {
+                        let b = constants.get(name).context("bias is not a constant")?;
+                        bias[..b.len()].copy_from_slice(b);
+                    }
+                    let t = make(oc, h, w);
+                    let p: [u32; 12] = [a.w as u32, a.h as u32, w as u32, h as u32, ig as u32, og as u32, k as u32, stride as u32, pad as u32, 1, 0, 0];
+                    let p = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes(&p), usage: wgpu::BufferUsages::UNIFORM });
+                    let pipeline = if depthwise { P_DEPTHWISE } else { P_CONV };
+                    let bind = bind(pipeline, &[(0, &p), (1, &a.buffer), (2, &t.buffer), (3, &storage(bytes(&packed))), (4, &storage(bytes(&bias)))]);
+                    steps.push(Step::Dispatch { pipeline, bind, x: (w as u32).div_ceil(8), y: (h as u32).div_ceil(8), z: og as u32 });
+                    match activation {
+                        tflite::ActivationFunctionType::NONE => {
+                            tensors.insert(out, t);
+                        }
+                        tflite::ActivationFunctionType::RELU => {
+                            let r = make(oc, h, w);
+                            steps.push(point(P_RELU, &r, &[(0, &t.buffer), (1, &r.buffer)]));
+                            tensors.insert(out, r);
+                        }
+                        other => bail!("unsupported activation {other:?}"),
+                    }
+                }
+                Kind::ADD | Kind::RELU => {
+                    let a = tensor(0)?;
+                    let t = make(a.c, a.h, a.w);
+                    if kind == Kind::ADD {
+                        let fused = op.builtin_options_as_add_options().map(|o| o.fused_activation_function());
+                        ensure!(fused.is_none_or(|f| f == tflite::ActivationFunctionType::NONE), "unsupported activation");
+                        let b = tensor(1)?;
+                        ensure!((a.c, a.h, a.w) == (b.c, b.h, b.w), "unsupported broadcast");
+                        steps.push(point(P_ADD, &t, &[(0, &a.buffer), (1, &t.buffer), (2, &b.buffer)]));
+                    } else {
+                        steps.push(point(P_RELU, &t, &[(0, &a.buffer), (1, &t.buffer)]));
+                    }
+                    tensors.insert(out, t);
+                }
+                Kind::PAD => {
+                    // Only used to add empty channels, which in planes of four is a copy.
+                    let a = tensor(0)?;
+                    let &[1, h, w, c] = shape(out)?.as_slice() else { bail!("unexpected padded shape") };
+                    ensure!((h, w) == (a.h, a.w), "padding of the picture is not supported");
+                    let t = make(c, h, w);
+                    steps.push(Step::Clear(t.buffer.clone()));
+                    steps.push(Step::Copy { from: a.buffer.clone(), to: t.buffer.clone(), offset: 0, size: a.size() });
+                    tensors.insert(out, t);
+                }
+                Kind::MAX_POOL_2D => {
+                    let a = tensor(0)?;
+                    let o = op.builtin_options_as_pool_2_doptions().context("no options")?;
+                    let sizes = [o.filter_width(), o.filter_height(), o.stride_w(), o.stride_h()];
+                    ensure!(sizes == [2; 4] && o.fused_activation_function() == tflite::ActivationFunctionType::NONE, "unsupported pooling");
+                    let t = make(a.c, a.h.div_ceil(2), a.w.div_ceil(2));
+                    let p: [u32; 4] = [a.w as u32, a.h as u32, t.w as u32, t.h as u32];
+                    let p = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes(&p), usage: wgpu::BufferUsages::UNIFORM });
+                    let bind = bind(P_POOL, &[(0, &p), (1, &a.buffer), (2, &t.buffer)]);
+                    steps.push(Step::Dispatch { pipeline: P_POOL, bind, x: (t.w as u32).div_ceil(8), y: (t.h as u32).div_ceil(8), z: a.c.div_ceil(4) as u32 });
+                    tensors.insert(out, t);
+                }
+                other => bail!("unsupported operation {other:?}"),
+            }
+        }
+
+        let mut outputs = Vec::new();
+        for o in graph.outputs().context("no outputs")? {
+            outputs.extend(joined.remove(&o).context("unexpected output")?);
+        }
+        Net::finish(gpu, pipelines, steps, input, outputs)
+    }
+
+    /// `values`: channels x height x width. Returns every output with its channels
+    /// last (height x width x channels).
+    pub fn run(&self, values: &[f32]) -> Result<Vec<Vec<f32>>> {
         let (c, pixels) = (self.input.c, self.input.h * self.input.w);
         ensure!(values.len() == c * pixels, "wrong input size");
         let mut packed = vec![0.0f32; c.div_ceil(4) * pixels * 4];
@@ -403,6 +612,7 @@ impl Net {
                         pass.dispatch_workgroups(*x, *y, *z);
                     }
                     Step::Copy { from, to, offset, size } => encoder.copy_buffer_to_buffer(from, 0, to, *offset, *size),
+                    Step::Clear(buffer) => encoder.clear_buffer(buffer, 0, None),
                 }
             }
             if let Some(previous) = submitted.take() {
@@ -411,13 +621,39 @@ impl Net {
             submitted = gpu.queue.submit([encoder.finish()]);
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.output.buffer, 0, &self.readback, 0, self.output.size());
+        let mut offset = 0;
+        for t in &self.outputs {
+            encoder.copy_buffer_to_buffer(&t.buffer, 0, &self.readback, offset, t.size());
+            offset += t.size();
+        }
         let last = gpu.queue.submit([encoder.finish()]).context("nothing was submitted")?;
         let data = gpu.read(&self.readback, last)?;
-        let out = data.chunks_exact(16).take(self.output.h * self.output.w).map(|c| f32::from_le_bytes(c[..4].try_into().unwrap())).collect();
+        let all: Vec<f32> = data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut at = 0;
+        let out = self
+            .outputs
+            .iter()
+            .map(|t| {
+                let pixels = t.h * t.w;
+                let planes = &all[at..at + t.size() as usize / 4];
+                at += planes.len();
+                (0..pixels * t.c).map(|i| planes[(i % t.c / 4 * pixels + i / t.c) * 4 + i % t.c % 4]).collect()
+            })
+            .collect();
         drop(data);
         self.readback.unmap();
         gpu.usable()?;
         Ok(out)
+    }
+}
+
+/// IEEE half precision to single.
+fn half(v: u16) -> f32 {
+    let sign = if v & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = ((v >> 10 & 31) as i32, (v & 1023) as f32);
+    sign * match e {
+        0 => m * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     }
 }
