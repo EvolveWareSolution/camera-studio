@@ -127,7 +127,8 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
   and falls back to the CPU. The status line shows which is in use. On Fedora, H.264 through VA-API on AMD needs
   `mesa-va-drivers-freeworld` from RPM Fusion.
 - Settings > Video > Picture processing: "Auto" puts the picture together on the GPU (Vulkan, Direct3D 12 or
-  OpenGL) and falls back to the CPU. This covers the effects and the background blur model too.
+  OpenGL) and falls back to the CPU. This covers the effects, the background and face models, turning the picture
+  and the Linux virtual camera's colour conversion.
   Developers can compare the two paths with `CAMERA_STUDIO_GPU_TESTS=1 cargo test --release`.
 - With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
   extension to show the tray icon; without it, turn this setting off.
@@ -208,8 +209,7 @@ Then load the module (step 2). The private key must not have a passphrase, or au
 
 - Chat overlay reads Twitch only.
 - Web overlay is a Chromium screenshot every 3 seconds, so animations are not smooth.
-- Background effects use a small model (u2netp) on the CPU; the mask updates a few times a second on slow machines.
-- Compositing is on the CPU: 720p30 is the safe setting; 1080p/4K depend on the machine.
+- Without a usable GPU everything runs on the CPU, where 720p30 is the safe setting.
 - "Remove" background produces chroma green.
 - Stream Deck: keys 1-3 record / live / mute, then scenes. Needs a udev rule for USB access.
 - Update check is off unless built with `CAMERA_STUDIO_REPO=owner/name`.

@@ -105,6 +105,25 @@ enum Picture {
     Gpu(Arc<wgpu::Texture>),
 }
 
+/// A source's newest picture, and the turn that makes it upright. The painter turns it.
+struct Camera {
+    name: String,
+    frame: Shared,
+    turn: u16,
+}
+
+impl Camera {
+    fn view(&self) -> View {
+        View { rotate: self.turn, ..View::default() }
+    }
+
+    /// Width and height once upright.
+    fn size(&self) -> (usize, usize) {
+        let (w, h) = (self.frame.w, self.frame.h);
+        if self.turn % 180 != 0 { (h, w) } else { (w, h) }
+    }
+}
+
 /// What the Image and Effects tabs ask for.
 struct Settings {
     bg: String,
@@ -341,8 +360,9 @@ impl Engine {
                 plan.push(("portrait".into(), portrait_size(w, h)));
             }
             if cfg.flag("out.separate") {
-                for (name, f) in self.live_sources() {
-                    plan.push((name, (f.w & !1, f.h & !1)));
+                for c in self.live_sources() {
+                    let (cw, ch) = c.size();
+                    plan.push((c.name, (cw & !1, ch & !1)));
                 }
             }
             for (name, (ow, oh)) in plan {
@@ -406,7 +426,7 @@ impl Engine {
     }
 
     /// Every source currently delivering pictures, in priority order.
-    fn live_sources(&self) -> Vec<(String, Shared)> {
+    fn live_sources(&self) -> Vec<Camera> {
         let cfg = &self.app.cfg;
         let fresh = |l: &Latest| l.lock().unwrap().as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(f, _)| f.clone());
         let mut out = Vec::new();
@@ -415,14 +435,14 @@ impl Engine {
             if cfg.flag(if p.usb { "source.usb" } else { "source.wifi" }) {
                 for ((name, v), turn) in ["phone", "phone2"].iter().zip(&p.video).zip(p.rotation) {
                     if let Some(f) = fresh(v) {
-                        out.push((name.to_string(), upright(f, turn)));
+                        out.push(Camera { name: name.to_string(), frame: f, turn });
                     }
                 }
             }
         }
         for key in ["dslr", "webcam"] {
             if let Some(f) = self.sources.get(key).and_then(|s| fresh(&s.latest)) {
-                out.push((key.into(), f));
+                out.push(Camera { name: key.into(), frame: f, turn: 0 });
             }
         }
         out
@@ -462,12 +482,13 @@ impl Engine {
     }
 
     /// Camera picture with the Image and Effects tabs applied.
-    fn process(&mut self, src: &Shared, phone: bool, w: usize, h: usize) -> (Picture, View) {
+    fn process(&mut self, camera: &Camera, w: usize, h: usize) -> (Picture, View) {
+        let (src, phone) = (&camera.frame, camera.name.starts_with("phone"));
         let cfg = self.app.cfg.clone();
         let mut view = View {
             // The phone may have mirrored its picture before sending it.
             mirror: cfg.flag("image.mirror") && !(phone && self.app.server.phone.lock().unwrap().mirrored[0]),
-            rotate: cfg.num("image.rotate") as u16,
+            rotate: (cfg.num("image.rotate") as u16 + camera.turn) % 360,
             // The phone zooms optically/in-sensor itself.
             zoom: if phone { 1.0 } else { cfg.num("image.zoom") },
             ..View::default()
@@ -639,11 +660,10 @@ impl Engine {
             match l.kind.as_str() {
                 "camera" => {
                     let idx: usize = l.value.parse().unwrap_or(0);
-                    let Some((name, f)) = cameras.get(idx) else { continue };
-                    let phone = name.starts_with("phone");
+                    let Some(camera) = cameras.get(idx) else { continue };
                     if idx == 0 {
                         if processed.is_none() {
-                            processed = Some(self.process(f, phone, w, h));
+                            processed = Some(self.process(camera, w, h));
                         }
                         let (pic, view) = processed.as_ref().unwrap();
                         ops.push(match pic {
@@ -651,7 +671,7 @@ impl Engine {
                             Picture::Gpu(t) => Op::Texture { tex: t.clone(), rect: r, view: *view },
                         });
                     } else {
-                        ops.push(draw(f, r, View::default()));
+                        ops.push(draw(&camera.frame, r, camera.view()));
                     }
                 }
                 "screen" => {
@@ -715,8 +735,11 @@ impl Engine {
         for (name, o) in self.records.iter().chain(&self.streams) {
             match name.as_str() {
                 "portrait" => portrait.iter().for_each(|p| o.video(p)),
-                n => match cameras.iter().find(|c| c.0 == n) {
-                    Some((_, f)) => o.video(&crop_even(f, o.size)),
+                n => match cameras.iter().find(|c| c.name == n) {
+                    Some(c) => {
+                        let (ow, oh) = o.size;
+                        o.video(&self.painter.paint(ow, oh, &[draw(&c.frame, [0, 0, ow as i32, oh as i32], c.view())], cpu_only));
+                    }
                     None => o.video(&self.canvas),
                 },
             }
@@ -746,16 +769,6 @@ impl Engine {
     }
 }
 
-fn upright(f: Shared, degrees: u16) -> Shared {
-    if degrees == 0 {
-        return f;
-    }
-    let (w, h) = if degrees % 180 != 0 { (f.h, f.w) } else { (f.w, f.h) };
-    let mut out = Frame::new(w, h, [0, 0, 0, 255]);
-    out.draw(&f, [0, 0, w as i32, h as i32], View { rotate: degrees, ..View::default() }, 1.0);
-    Arc::new(out)
-}
-
 fn draw(src: &Shared, rect: [i32; 4], view: View) -> Op {
     Op::Draw { src: src.clone(), rect, view, opacity: 1.0 }
 }
@@ -776,12 +789,6 @@ fn accent(theme: &str) -> [u8; 4] {
 fn portrait_size(_w: usize, h: usize) -> (usize, usize) {
     ((h * 9 / 16) & !1, h)
 }
-fn crop_even(f: &Frame, (w, h): (usize, usize)) -> Frame {
-    let mut out = Frame::new(w, h, [0, 0, 0, 255]);
-    out.draw(f, [0, 0, w as i32, h as i32], View::default(), 1.0);
-    out
-}
-
 /// Still images and animated GIFs, with per-frame delays in milliseconds.
 fn load_image(path: &str) -> Vec<(Shared, u32)> {
     use image::AnimationDecoder;
