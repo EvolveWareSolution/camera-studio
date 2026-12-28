@@ -1,6 +1,6 @@
 //! wgpu (Vulkan, Direct3D 12 or OpenGL) version of the compositor.
 use crate::compose::{placement, Op};
-use crate::frame::{Frame, Shared};
+use crate::frame::{Frame, Shared, View};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -158,7 +158,7 @@ impl Gpu {
         Ok(Gpu { device, queue, pipeline, sampler, blank, cache: Default::default(), failed })
     }
 
-    fn usable(&self) -> Result<()> {
+    pub fn usable(&self) -> Result<()> {
         ensure!(!self.failed.load(Ordering::Relaxed), "the GPU reported an error");
         Ok(())
     }
@@ -190,6 +190,80 @@ impl Gpu {
         Ok(t)
     }
 
+    /// The bind group for one draw or fill on a `w` x `h` target. None: nothing to draw.
+    fn bind(&self, cache: &mut Cache, w: usize, h: usize, op: &Op) -> Result<Option<wgpu::BindGroup>> {
+        let size = |sw: f32, sh: f32| [sw, sh, w as f32, h as f32];
+        let textured = |src: (usize, usize), rect: [i32; 4], view: View, opacity: f32| {
+            let p = placement(src, rect, view);
+            Params {
+                rect: rect.map(|v| v as f32),
+                place: [p.cx, p.cy, p.k, opacity.clamp(0.0, 1.0)],
+                size: size(p.sw, p.sh),
+                color: [0.0; 4],
+                flags: [view.mirror as u32, (view.rotate % 360) as u32, 0, 0],
+            }
+        };
+        let shown = |rect: &[i32; 4]| rect[2] > 0 && rect[3] > 0;
+        let (params, tex) = match op {
+            Op::Draw { src, rect, view, opacity } if shown(rect) && src.w > 0 && src.h > 0 => {
+                (textured((src.w, src.h), *rect, *view, *opacity), Some(self.upload(cache, src)?))
+            }
+            Op::Texture { tex, rect, view } if shown(rect) => {
+                (textured((tex.width() as usize, tex.height() as usize), *rect, *view, 1.0), Some(tex.clone()))
+            }
+            Op::Fill { rect, rgba } if shown(rect) => {
+                let params = Params { rect: rect.map(|v| v as f32), place: [0.0; 4], size: size(1.0, 1.0), color: rgba.map(|c| c as f32 / 255.0), flags: [0, 0, 1, 0] };
+                (params, None)
+            }
+            _ => return Ok(None),
+        };
+        let view = tex.as_deref().unwrap_or(&self.blank).create_view(&Default::default());
+        let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes(&[params]), usage: wgpu::BufferUsages::UNIFORM });
+        Ok(Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })))
+    }
+
+    fn render(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, binds: &[wgpu::BindGroup], clear: bool) {
+        let load = if clear { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        for bind in binds {
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    /// Paint `ops` onto a texture that stays on the GPU.
+    pub fn draw_to(&self, target: &wgpu::Texture, ops: &[Op], clear: bool) -> Result<()> {
+        self.usable()?;
+        let mut cache = self.cache.lock().unwrap();
+        let (w, h) = (target.width() as usize, target.height() as usize);
+        let mut binds = Vec::new();
+        for op in ops {
+            binds.extend(self.bind(&mut cache, w, h, op)?);
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.render(&mut encoder, &target.create_view(&Default::default()), &binds, clear);
+        self.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    pub fn wait(&self, submitted: wgpu::SubmissionIndex) -> Result<()> {
+        self.device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(std::time::Duration::from_secs(5)) })?;
+        Ok(())
+    }
+
     /// Paint `ops` over black and read the result back.
     pub fn paint(&self, w: usize, h: usize, ops: &[Op]) -> Result<Frame> {
         self.usable()?;
@@ -209,47 +283,7 @@ impl Gpu {
 
         let mut binds = Vec::new();
         for op in ops {
-            let size = |sw: f32, sh: f32| [sw, sh, w as f32, h as f32];
-            let (params, tex) = match op {
-                Op::Draw { src, rect, view, opacity } => {
-                    if rect[2] <= 0 || rect[3] <= 0 || src.w == 0 || src.h == 0 {
-                        continue;
-                    }
-                    let p = placement((src.w, src.h), *rect, *view);
-                    let params = Params {
-                        rect: rect.map(|v| v as f32),
-                        place: [p.cx, p.cy, p.k, opacity.clamp(0.0, 1.0)],
-                        size: size(p.sw, p.sh),
-                        color: [0.0; 4],
-                        flags: [view.mirror as u32, (view.rotate % 360) as u32, 0, 0],
-                    };
-                    (params, Some(self.upload(&mut cache, src)?))
-                }
-                Op::Fill { rect, rgba } => {
-                    if rect[2] <= 0 || rect[3] <= 0 {
-                        continue;
-                    }
-                    let params = Params {
-                        rect: rect.map(|v| v as f32),
-                        place: [0.0; 4],
-                        size: size(1.0, 1.0),
-                        color: rgba.map(|c| c as f32 / 255.0),
-                        flags: [0, 0, 1, 0],
-                    };
-                    (params, None)
-                }
-            };
-            let view = tex.as_deref().unwrap_or(&self.blank).create_view(&Default::default());
-            let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes(&[params]), usage: wgpu::BufferUsages::UNIFORM });
-            binds.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            }));
+            binds.extend(self.bind(&mut cache, w, h, op)?);
         }
 
         if !cache.targets.iter().any(|t| t.w == w && t.h == h) {
@@ -271,23 +305,7 @@ impl Gpu {
         let target = cache.targets.iter().find(|t| t.w == w && t.h == h).unwrap();
         let view = target.tex.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            for bind in &binds {
-                pass.set_bind_group(0, bind, &[]);
-                pass.draw(0..4, 0..1);
-            }
-        }
+        self.render(&mut encoder, &view, &binds, true);
         encoder.copy_texture_to_buffer(
             target.tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -314,7 +332,7 @@ impl Gpu {
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(std::time::Duration::from_secs(5)) })?;
+        self.wait(submitted)?;
         rx.recv_timeout(std::time::Duration::from_secs(5)).context("the GPU did not answer")??;
         Ok(buffer.slice(..).get_mapped_range()?)
     }
@@ -343,10 +361,11 @@ pub fn texture(device: &wgpu::Device, w: usize, h: usize, usage: wgpu::TextureUs
 pub mod tests {
     use super::*;
     use crate::compose::paint_cpu;
-    use crate::frame::View;
 
-    /// Tests run on whatever Vulkan / D3D12 there is, software included. None: nothing to test.
+    /// GPU tests are opt-in (CAMERA_STUDIO_GPU_TESTS=1), as build servers have no real GPU.
+    /// They also run on software Vulkan.
     pub fn gpu() -> Option<Arc<Gpu>> {
+        std::env::var_os("CAMERA_STUDIO_GPU_TESTS")?;
         std::env::set_var("CAMERA_STUDIO_SOFTWARE_GPU", "1");
         Gpu::shared().map_err(|e| eprintln!("skipped: {e:#}")).ok()
     }

@@ -1,5 +1,8 @@
 //! One thread that turns the configuration into running sources and outputs.
 use crate::compose::{Op, Painter};
+use crate::effects::Face;
+use crate::gpu::Gpu;
+use crate::gpufx::{self, Effects as GpuFx};
 use crate::audio::{Mixer, VirtualMic, BLOCK, RATE};
 use crate::config::{load_json, save_json, Config};
 use crate::effects::{self, Analyzer, Background};
@@ -88,11 +91,50 @@ struct Engine {
     transition: Option<(Shared, Instant)>,
     canvas: Shared,
     painter: Painter,
+    gpu_fx: Option<GpuFx>,
     /// Rendered text, by content and size.
     texts: HashMap<(String, i32, i32, u32), Shared>,
     sent_phone: Value,
     autostart: Option<bool>,
     tick: u64,
+}
+
+/// The camera picture after the effects, wherever it was made.
+enum Picture {
+    Cpu(Shared),
+    Gpu(Arc<wgpu::Texture>),
+}
+
+/// What the Image and Effects tabs ask for.
+struct Settings {
+    bg: String,
+    depth: f32,
+    grade: effects::Grade,
+    retouch: f32,
+    fill: f32,
+    spot: bool,
+    ar: String,
+    want_mask: bool,
+    want_face: bool,
+    replacement: Option<Shared>,
+}
+
+enum Behind<'a> {
+    Keep,
+    Blur(usize),
+    Picture(&'a Shared),
+    Green,
+}
+
+impl Settings {
+    fn background(&self) -> Behind<'_> {
+        match self.bg.as_str() {
+            "Blur" => Behind::Blur(3 + self.depth as usize),
+            "Replace" => self.replacement.as_ref().map_or(Behind::Keep, Behind::Picture),
+            "Remove" => Behind::Green,
+            _ => Behind::Blur(self.depth as usize),
+        }
+    }
 }
 
 fn size_of(cfg: &Config) -> (usize, usize) {
@@ -132,6 +174,7 @@ impl Engine {
             transition: None,
             canvas: Arc::new(Frame::new(1280, 720, [0, 0, 0, 255])),
             painter: Painter::new(),
+            gpu_fx: None,
             texts: HashMap::new(),
             sent_phone: Value::Null,
             autostart: None,
@@ -419,7 +462,7 @@ impl Engine {
     }
 
     /// Camera picture with the Image and Effects tabs applied.
-    fn process(&mut self, src: &Shared, phone: bool, w: usize, h: usize) -> (Shared, View) {
+    fn process(&mut self, src: &Shared, phone: bool, w: usize, h: usize) -> (Picture, View) {
         let cfg = self.app.cfg.clone();
         let mut view = View {
             // The phone may have mirrored its picture before sending it.
@@ -446,7 +489,7 @@ impl Engine {
         let plain = !want_mask && !want_face && grade.is_neutral() && cfg.num("fx.retouch") <= 0.0 && !["Warm film", "Sparkle"].contains(&ar.as_str());
         if plain {
             self.framing = (1.0, 0.5, 0.5);
-            return (src.clone(), view);
+            return (Picture::Cpu(src.clone()), view);
         }
 
         // Work at output resolution, without zoom or mirroring yet.
@@ -454,31 +497,22 @@ impl Engine {
         let (sw, sh) = if turned { (src.h, src.w) } else { (src.w, src.h) };
         let k = (w as f32 / sw as f32).max(h as f32 / sh as f32).min(1.0);
         let (pw, ph) = (((sw as f32 * k) as usize).max(2), ((sh as f32 * k) as usize).max(2));
-        let mut pic = Frame::new(pw, ph, [0, 0, 0, 255]);
-        pic.draw(src, [0, 0, pw as i32, ph as i32], View { rotate: view.rotate, ..View::default() }, 1.0);
+        let cpu_only = cfg.text("video.compositor") == "CPU";
+        let rotate = view.rotate;
         view.rotate = 0;
+        let replacement = (want_mask && bg == "Replace").then(|| self.image(&cfg.text("fx.backgroundImage"))).flatten();
+        let effects = Settings { bg, depth, grade, retouch: cfg.num("fx.retouch"), fill, spot, ar, want_mask, want_face, replacement };
 
-        // The copy is large, so make it only when an effect will look at it.
-        if self.tick % 2 == 0 && (want_mask || want_face) {
-            self.analyzer.submit(Arc::new(pic.clone()), want_mask, want_face);
-        }
-        let analysis = self.analyzer.result.lock().unwrap().clone();
-        let face = analysis.face.filter(|_| want_face);
-
-        if let Some(mask) = analysis.mask.filter(|_| want_mask) {
-            let replacement = (bg == "Replace").then(|| self.image(&cfg.text("fx.backgroundImage"))).flatten();
-            let choice = match bg.as_str() {
-                "Blur" => Background::Blur(3 + depth as usize),
-                "Replace" => replacement.as_deref().map_or(Background::Keep, Background::Replace),
-                "Remove" => Background::Remove,
-                _ => Background::Blur(depth as usize),
-            };
-            effects::background(&mut pic, &mask, choice);
-        }
-        effects::grade(&mut pic, &grade);
-        effects::retouch(&mut pic, cfg.num("fx.retouch"));
-        effects::light(&mut pic, face, fill, spot);
-        effects::ar(&mut pic, &ar, face, self.tick);
+        let gpu = self.painter.gpu(cpu_only);
+        let on_gpu = gpu.and_then(|gpu| match self.effects_on_gpu(gpu, src, rotate, (pw, ph), &effects, cpu_only) {
+            Ok(done) => Some(done),
+            Err(e) => {
+                self.painter.give_up(&e);
+                self.gpu_fx = None;
+                None
+            }
+        });
+        let (pic, face) = on_gpu.unwrap_or_else(|| self.effects_on_cpu(src, rotate, (pw, ph), &effects, cpu_only));
 
         // Smoothly follow the face when auto framing.
         let target = match face.filter(|_| framing) {
@@ -492,7 +526,76 @@ impl Engine {
             view.cx = self.framing.1;
             view.cy = self.framing.2;
         }
-        (Arc::new(pic), view)
+        (pic, view)
+    }
+
+    /// The person mask and face found so far, asking for new ones every other frame.
+    fn analysis(&self, effects: &Settings, picture: impl FnOnce() -> Option<Shared>, cpu_only: bool) -> (Option<Arc<Vec<f32>>>, Option<Face>) {
+        // The picture is large, so make it only when an effect will look at it.
+        if self.tick % 2 == 0 && (effects.want_mask || effects.want_face) {
+            if let Some(p) = picture() {
+                self.analyzer.submit(p, effects.want_mask, effects.want_face, cpu_only);
+            }
+        }
+        let a = self.analyzer.result.lock().unwrap().clone();
+        (a.mask.filter(|_| effects.want_mask), a.face.filter(|_| effects.want_face))
+    }
+
+    fn effects_on_gpu(&mut self, gpu: Arc<Gpu>, src: &Shared, rotate: u16, (w, h): (usize, usize), e: &Settings, cpu_only: bool) -> anyhow::Result<(Picture, Option<Face>)> {
+        if self.gpu_fx.is_none() {
+            self.gpu_fx = Some(GpuFx::new(gpu.clone())?);
+        }
+        // The models look at 160 pixels or fewer, so a small copy is enough for them.
+        let k = (480.0 / w.max(h) as f32).min(1.0);
+        let small = (((w as f32 * k) as usize).max(2), ((h as f32 * k) as usize).max(2));
+        let full = [0, 0, small.0 as i32, small.1 as i32];
+        let view = View { rotate, ..View::default() };
+        let (mask, face) = self.analysis(e, || gpu.paint(small.0, small.1, &[draw(src, full, view)]).ok().map(Arc::new), cpu_only);
+        let background = mask.as_ref().and_then(|m| {
+            let behind = match e.background() {
+                Behind::Keep => return None,
+                Behind::Blur(r) => gpufx::Behind::Blur(r),
+                Behind::Picture(p) => gpufx::Behind::Picture(p),
+                Behind::Green => gpufx::Behind::Green,
+            };
+            Some((&m[..], behind))
+        });
+        let job = gpufx::Job {
+            src,
+            rotate,
+            size: (w, h),
+            background,
+            grade: &e.grade,
+            retouch: e.retouch,
+            face: face.map_or((0.5, 0.45), |f| (f.cx, f.cy)),
+            fill: e.fill,
+            spot: e.spot,
+            warm: e.ar == "Warm film",
+            tick: self.tick,
+            shapes: effects::shapes(&e.ar, face, self.tick, w, h),
+        };
+        let tex = self.gpu_fx.as_mut().unwrap().apply(job)?;
+        Ok((Picture::Gpu(tex), face))
+    }
+
+    fn effects_on_cpu(&mut self, src: &Shared, rotate: u16, (w, h): (usize, usize), e: &Settings, cpu_only: bool) -> (Picture, Option<Face>) {
+        let mut pic = Frame::new(w, h, [0, 0, 0, 255]);
+        pic.draw(src, [0, 0, w as i32, h as i32], View { rotate, ..View::default() }, 1.0);
+        let (mask, face) = self.analysis(e, || Some(Arc::new(pic.clone())), cpu_only);
+        if let Some(mask) = mask {
+            let choice = match e.background() {
+                Behind::Keep => Background::Keep,
+                Behind::Blur(r) => Background::Blur(r),
+                Behind::Picture(p) => Background::Replace(p),
+                Behind::Green => Background::Remove,
+            };
+            effects::background(&mut pic, &mask, choice);
+        }
+        effects::grade(&mut pic, &e.grade);
+        effects::retouch(&mut pic, e.retouch);
+        effects::light(&mut pic, face, e.fill, e.spot);
+        effects::ar(&mut pic, &e.ar, face, self.tick);
+        (Picture::Cpu(Arc::new(pic)), face)
     }
 
     fn render(&mut self) {
@@ -523,7 +626,7 @@ impl Engine {
         let cpu_only = cfg.text("video.compositor") == "CPU";
         let mut ops = Vec::new();
         let mut texts = HashMap::new();
-        let mut processed: Option<(Shared, View)> = None;
+        let mut processed: Option<(Picture, View)> = None;
         self.web.retain(|id, _| layers.iter().any(|l| l.id == *id));
         for l in layers.iter().filter(|l| l.visible) {
             let r = [
@@ -543,7 +646,10 @@ impl Engine {
                             processed = Some(self.process(f, phone, w, h));
                         }
                         let (pic, view) = processed.as_ref().unwrap();
-                        ops.push(draw(pic, r, *view));
+                        ops.push(match pic {
+                            Picture::Cpu(f) => draw(f, r, *view),
+                            Picture::Gpu(t) => Op::Texture { tex: t.clone(), rect: r, view: *view },
+                        });
                     } else {
                         ops.push(draw(f, r, View::default()));
                     }

@@ -1,11 +1,13 @@
 //! Person segmentation (u2netp), face detection (BlazeFace) and image filters.
 use crate::frame::{Frame, Shared, View};
+use crate::gpu::Gpu;
+use crate::nn::Net;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use tract_onnx::prelude::*;
 
-const SEG: usize = 160;
+const SEG: usize = crate::gpufx::MASK;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Face {
@@ -23,19 +25,20 @@ pub struct Analysis {
 
 /// Inference runs on its own thread so slow models never stall the video.
 pub struct Analyzer {
-    tx: SyncSender<(Shared, bool, bool)>,
+    tx: SyncSender<(Shared, bool, bool, bool)>,
     pub result: Arc<Mutex<Analysis>>,
 }
 
 impl Analyzer {
     pub fn start() -> Self {
-        let (tx, rx) = sync_channel::<(Shared, bool, bool)>(1);
+        let (tx, rx) = sync_channel::<(Shared, bool, bool, bool)>(1);
         let result = Arc::new(Mutex::new(Analysis::default()));
         let out = result.clone();
         std::thread::spawn(move || {
             let mut seg = None;
             let mut face = None;
-            while let Ok((frame, want_mask, want_face)) = rx.recv() {
+            let mut gpu_seg = GpuSeg::Untried;
+            while let Ok((frame, want_mask, want_face, cpu_only)) = rx.recv() {
                 if want_face {
                     if face.is_none() {
                         face = load_face().map_err(|e| eprintln!("face model: {e:#}")).ok();
@@ -46,33 +49,61 @@ impl Analyzer {
                     }
                 }
                 if want_mask {
-                    if seg.is_none() {
-                        seg = load_seg().map_err(|e| eprintln!("segmentation model: {e:#}")).ok();
-                    }
-                    if let Some(m) = &seg {
-                        if let Ok(mut mask) = segment(m, &frame) {
-                            let mut a = out.lock().unwrap();
-                            if let Some(prev) = &a.mask {
-                                for (n, p) in mask.iter_mut().zip(prev.iter()) {
-                                    *n = *n * 0.7 + p * 0.3;
+                    let mut mask = None;
+                    if !cpu_only {
+                        if let GpuSeg::Untried = gpu_seg {
+                            gpu_seg = match Gpu::shared().and_then(|g| Net::load(g, &model_path("u2netp.onnx"), 3, SEG)) {
+                                Ok(n) => GpuSeg::Ready(Box::new(n)),
+                                Err(e) => {
+                                    eprintln!("segmentation on the CPU: {e:#}");
+                                    GpuSeg::Broken
+                                }
+                            };
+                        }
+                        if let GpuSeg::Ready(net) = &gpu_seg {
+                            match net.run(&seg_input(&frame)) {
+                                Ok(out) => mask = Some(normalize(&out)),
+                                Err(e) => {
+                                    eprintln!("GPU segmentation failed, using the CPU: {e:#}");
+                                    gpu_seg = GpuSeg::Broken;
                                 }
                             }
-                            a.mask = Some(Arc::new(mask));
                         }
+                    }
+                    if mask.is_none() {
+                        if seg.is_none() {
+                            seg = load_seg().map_err(|e| eprintln!("segmentation model: {e:#}")).ok();
+                        }
+                        mask = seg.as_ref().and_then(|m| segment(m, &frame).ok());
+                    }
+                    if let Some(mut mask) = mask {
+                        let mut a = out.lock().unwrap();
+                        if let Some(prev) = &a.mask {
+                            for (n, p) in mask.iter_mut().zip(prev.iter()) {
+                                *n = *n * 0.7 + p * 0.3;
+                            }
+                        }
+                        a.mask = Some(Arc::new(mask));
                     }
                 }
             }
         });
         Analyzer { tx, result }
     }
-    pub fn submit(&self, f: Shared, mask: bool, face: bool) {
+    pub fn submit(&self, f: Shared, mask: bool, face: bool, cpu_only: bool) {
         if mask || face {
-            let _ = self.tx.try_send((f, mask, face));
+            let _ = self.tx.try_send((f, mask, face, cpu_only));
         }
     }
 }
 
 type Onnx = Arc<TypedRunnableModel>;
+
+enum GpuSeg {
+    Untried,
+    Ready(Box<Net>),
+    Broken,
+}
 
 pub fn model_path(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default();
@@ -93,18 +124,33 @@ fn load_face() -> TractResult<Onnx> {
     tract_tflite::tflite().model_for_path(model_path("face_detection_short_range.tflite"))?.into_optimized()?.into_runnable()
 }
 
-fn segment(m: &Onnx, f: &Frame) -> TractResult<Vec<f32>> {
+/// The model input: 3 x SEG x SEG, normalised.
+fn seg_input(f: &Frame) -> Vec<f32> {
     let mean = [0.485, 0.456, 0.406];
     let std = [0.229, 0.224, 0.225];
-    let t: Tensor = tract_ndarray::Array4::from_shape_fn((1, 3, SEG, SEG), |(_, c, y, x)| {
-        let p = f.px(x * f.w / SEG, y * f.h / SEG);
-        (p[c] as f32 / 255.0 - mean[c]) / std[c]
-    })
-    .into();
+    let mut v = Vec::with_capacity(3 * SEG * SEG);
+    for c in 0..3 {
+        for y in 0..SEG {
+            for x in 0..SEG {
+                let p = f.px(x * f.w / SEG, y * f.h / SEG);
+                v.push((p[c] as f32 / 255.0 - mean[c]) / std[c]);
+            }
+        }
+    }
+    v
+}
+
+/// Stretch the model output to 0..1.
+fn normalize(v: &[f32]) -> Vec<f32> {
+    let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    v.iter().map(|x| (x - lo) / (hi - lo).max(1e-6)).collect()
+}
+
+fn segment(m: &Onnx, f: &Frame) -> TractResult<Vec<f32>> {
+    let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, SEG, SEG), seg_input(f))?.into();
     let out = m.run(tvec!(t.into()))?;
     let v: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
-    let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
-    Ok(v.iter().map(|x| (x - lo) / (hi - lo).max(1e-6)).collect())
+    Ok(normalize(&v))
 }
 
 /// SSD anchors of BlazeFace short range: 16x16 grid x2 and 8x8 grid x6.
@@ -266,32 +312,26 @@ pub fn light(f: &mut Frame, face: Option<Face>, fill: f32, spot: bool) {
     });
 }
 
-pub fn ar(f: &mut Frame, kind: &str, face: Option<Face>, tick: u64) {
+/// The small shapes of the AR effects, as rectangles on a `w` x `h` picture.
+pub fn shapes(kind: &str, face: Option<Face>, tick: u64, w: usize, h: usize) -> Vec<([i32; 4], [u8; 4])> {
+    let mut out = Vec::new();
     match kind {
-        "Warm film" => {
-            f.data.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
-                let grain = ((i as u64).wrapping_mul(2654435761).wrapping_add(tick * 97) >> 7 & 15) as i32 - 7;
-                for (c, k) in [(0, 14), (1, 4), (2, -12)] {
-                    p[c] = (p[c] as i32 + k + grain).clamp(0, 255) as u8;
-                }
-            });
-        }
         "Sparkle" => {
             for i in 0..40u64 {
                 let seed = (i + 1).wrapping_mul(0x9E3779B97F4A7C15);
-                let x = (seed % f.w as u64) as i32;
-                let y = (((seed >> 20) + tick * (1 + i % 4)) % f.h as u64) as i32;
+                let x = (seed % w as u64) as i32;
+                let y = (((seed >> 20) + tick * (1 + i % 4)) % h as u64) as i32;
                 let s = 2 + ((tick / 4 + i) % 4) as i32;
-                f.fill([x - s, y, 2 * s + 1, 1], [255, 250, 200, 230]);
-                f.fill([x, y - s, 1, 2 * s + 1], [255, 250, 200, 230]);
+                out.push(([x - s, y, 2 * s + 1, 1], [255, 250, 200, 230]));
+                out.push(([x, y - s, 1, 2 * s + 1], [255, 250, 200, 230]));
             }
         }
         "Glasses" => {
-            let Some(face) = face else { return };
-            let [a, b] = face.eyes.map(|(x, y)| (x * f.w as f32, y * f.h as f32));
+            let Some(face) = face else { return out };
+            let [a, b] = face.eyes.map(|(x, y)| (x * w as f32, y * h as f32));
             let dist = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
             let r = dist * 0.36;
-            let mut dot = |x: f32, y: f32| f.fill([x as i32 - 2, y as i32 - 2, 4, 4], [20, 20, 24, 255]);
+            let mut dot = |x: f32, y: f32| out.push(([x as i32 - 2, y as i32 - 2, 4, 4], [20, 20, 24, 255]));
             for (ex, ey) in [a, b] {
                 for i in 0..120 {
                     let t = i as f32 / 120.0 * std::f32::consts::TAU;
@@ -307,11 +347,44 @@ pub fn ar(f: &mut Frame, kind: &str, face: Option<Face>, tick: u64) {
         }
         _ => {}
     }
+    out
+}
+
+pub fn ar(f: &mut Frame, kind: &str, face: Option<Face>, tick: u64) {
+    if kind == "Warm film" {
+        f.data.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
+            let grain = ((i as u64).wrapping_mul(2654435761).wrapping_add(tick * 97) >> 7 & 15) as i32 - 7;
+            for (c, k) in [(0, 14), (1, 4), (2, -12)] {
+                p[c] = (p[c] as i32 + k + grain).clamp(0, 255) as u8;
+            }
+        });
+    }
+    for (rect, rgba) in shapes(kind, face, tick, f.w, f.h) {
+        f.fill(rect, rgba);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_segmentation_matches_tract() {
+        let Some(gpu) = crate::gpu::tests::gpu() else { return };
+        let net = Net::load(gpu, &model_path("u2netp.onnx"), 3, SEG).unwrap();
+        let tract = load_seg().unwrap();
+        for f in [crate::gpu::tests::picture(SEG, SEG, 255), crate::gpu::tests::picture(640, 360, 255)] {
+            let start = std::time::Instant::now();
+            let got = normalize(&net.run(&seg_input(&f)).unwrap());
+            let gpu_time = start.elapsed();
+            let start = std::time::Instant::now();
+            let want = segment(&tract, &f).unwrap();
+            println!("GPU {gpu_time:?}, CPU {:?}", start.elapsed());
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert_eq!(got.len(), want.len());
+            assert!(worst < 0.02, "worst difference {worst}");
+        }
+    }
     /// Run with CAMERA_STUDIO_TEST_PHOTO=portrait.png cargo test -- --ignored --nocapture
     #[test]
     #[ignore]

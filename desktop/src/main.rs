@@ -8,6 +8,8 @@ mod effects;
 mod engine;
 mod frame;
 mod gpu;
+mod gpufx;
+mod nn;
 mod media;
 mod output;
 mod platform;

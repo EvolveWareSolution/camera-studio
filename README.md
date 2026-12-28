@@ -127,7 +127,8 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
   and falls back to the CPU. The status line shows which is in use. On Fedora, H.264 through VA-API on AMD needs
   `mesa-va-drivers-freeworld` from RPM Fusion.
 - Settings > Video > Picture processing: "Auto" puts the picture together on the GPU (Vulkan, Direct3D 12 or
-  OpenGL) and falls back to the CPU.
+  OpenGL) and falls back to the CPU. This covers the effects and the background blur model too.
+  Developers can compare the two paths with `CAMERA_STUDIO_GPU_TESTS=1 cargo test --release`.
 - With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
   extension to show the tray icon; without it, turn this setting off.
 

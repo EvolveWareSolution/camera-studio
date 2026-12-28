@@ -8,6 +8,15 @@ use std::sync::Arc;
 pub enum Op {
     Draw { src: Shared, rect: [i32; 4], view: View, opacity: f32 },
     Fill { rect: [i32; 4], rgba: [u8; 4] },
+    /// A picture that only exists on the GPU.
+    Texture { tex: Arc<wgpu::Texture>, rect: [i32; 4], view: View },
+}
+
+impl Op {
+    /// Draw a whole GPU picture into `rect`.
+    pub fn texture(tex: &wgpu::Texture, rect: [i32; 4]) -> Op {
+        Op::Texture { tex: Arc::new(tex.clone()), rect, view: View::default() }
+    }
 }
 
 /// Where a view puts the source: scale, centre in rotated-source pixels and that source's size.
@@ -38,6 +47,8 @@ pub fn paint_cpu(w: usize, h: usize, ops: &[Op]) -> Frame {
         match op {
             Op::Draw { src, rect, view, opacity } => canvas.draw(src, *rect, *view, *opacity),
             Op::Fill { rect, rgba } => canvas.fill(*rect, *rgba),
+            // Only reached in the frame in which the GPU stopped working.
+            Op::Texture { .. } => {}
         }
     }
     canvas
@@ -88,6 +99,12 @@ impl Painter {
             }
         }
         paint_cpu(w, h, ops)
+    }
+
+    /// Stop using the GPU after it failed outside `paint`.
+    pub fn give_up(&mut self, why: &anyhow::Error) {
+        eprintln!("GPU effects failed, using the CPU: {why:#}");
+        self.broken = true;
     }
 
     pub fn label(&self) -> &'static str {
