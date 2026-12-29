@@ -1,7 +1,7 @@
 # Packages the binary built beforehand with cargo. Used by the release build:
 #   REPO_DESKTOP=<path to desktop/> PKGVER=<version> makepkg
 pkgname=camera-studio
-pkgver=${PKGVER:-0.1.9}
+pkgver=${PKGVER:-0.1.10}
 pkgrel=1
 pkgdesc="Use a phone, webcam or DSLR as a studio camera"
 arch=('x86_64')
