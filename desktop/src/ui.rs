@@ -65,6 +65,8 @@ pub struct Backend {
     live: qt_property!(bool; NOTIFY status_changed),
 
     tick: qt_method!(fn(&mut self)),
+    /// Called more often than `tick`, so the preview keeps up with 60 fps.
+    preview: qt_method!(fn(&mut self)),
     set: qt_method!(fn(&mut self, key: QString, json_value: QString)),
     call: qt_method!(fn(&mut self, name: QString, arg: QString) -> QString),
 
@@ -98,14 +100,21 @@ impl Backend {
     fn tick(&mut self) {
         let app = self.app();
         self.refresh();
-        let (preview, status, notice, level, live) = {
+        let (status, notice, level, live) = {
             let v = app.view.lock().unwrap();
-            (v.preview.clone(), v.status.clone(), v.notice.clone(), v.level as f64, v.live)
+            (v.status.clone(), v.notice.clone(), v.level as f64, v.live)
         };
         update!(self, status, status_changed, QString::from(status));
         update!(self, live, status_changed, live);
         update!(self, notice, notice_changed, QString::from(notice));
         update!(self, level, level_changed, (level * 32.0).round() / 32.0);
+        if app.quit.load(Ordering::Relaxed) {
+            qml_quit();
+        }
+    }
+
+    fn preview(&mut self) {
+        let preview = self.app().view.lock().unwrap().preview.clone();
         let id = preview.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize);
         if id != self.last_preview {
             self.last_preview = id;
@@ -117,9 +126,6 @@ impl Backend {
             }
             self.frame = self.frame.wrapping_add(1);
             self.frame_changed();
-        }
-        if app.quit.load(Ordering::Relaxed) {
-            qml_quit();
         }
     }
 

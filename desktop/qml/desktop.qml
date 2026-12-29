@@ -25,6 +25,7 @@ ApplicationWindow {
 
     Binding { target: Theme; property: "s"; value: JSON.parse(backend.state) }
     Timer { interval: 33; running: true; repeat: true; onTriggered: backend.tick() }
+    Timer { interval: 8; running: win.visible; repeat: true; onTriggered: backend.preview() }
     onClosing: function(close) { if (Theme.s["general.tray"] && tray.available) { close.accepted = false; win.hide() } else win.call("quit") }
     function reveal() { win.show(); win.raise(); win.requestActivate() }
     Platform.SystemTrayIcon {
