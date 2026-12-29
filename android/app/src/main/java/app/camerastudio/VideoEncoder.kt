@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo.CodecCapabilities
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Surface
 import kotlin.concurrent.thread
 
@@ -100,12 +101,24 @@ class VideoEncoder(
                 if (key) data = header + data
                 val turn = rotation()
                 // A half turn is already done by the flipper.
-                link.video(stream, hevc, if (flipper != null && turn == 180) 0 else turn, mirrored, key, data)
+                link.video(stream, hevc, if (flipper != null && turn == 180) 0 else turn, mirrored, key, capturedAt(info.presentationTimeUs), data)
             }
         } catch (e: Exception) {
             // An encoder error must not take the whole app down.
             android.util.Log.e("CameraStudio", "encoder $stream", e)
         }
+    }
+
+    /**
+     * When the picture stamped [pts] was taken, on the System.nanoTime clock, or -1.
+     * Cameras stamp with either that clock or the one that also counts time asleep.
+     */
+    private fun capturedAt(pts: Long): Long {
+        val now = System.nanoTime() / 1000
+        val age = listOf(now - pts, SystemClock.elapsedRealtimeNanos() / 1000 - pts)
+            .filter { it in 0..2_000_000 }
+            .minOrNull() ?: return -1
+        return now - age
     }
 
     fun release() {

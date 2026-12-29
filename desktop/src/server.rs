@@ -14,11 +14,28 @@ use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use crate::latency::{self, Latency};
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Video packet flag: capture time (8 bytes) and time spent on the phone (4 bytes)
+/// follow the flags, both in microseconds.
+const TIMED: u8 = 16;
+
+/// Splits a video packet into the capture timing, if present, and the picture data.
+fn video_payload(body: &[u8]) -> Result<(Option<(i64, u32)>, &[u8])> {
+    ensure!(body.len() > 2, "empty video packet");
+    if body[1] & TIMED == 0 {
+        return Ok((None, &body[2..]));
+    }
+    ensure!(body.len() > 14, "short video packet");
+    let captured = i64::from_be_bytes(body[2..10].try_into()?);
+    let waited = u32::from_be_bytes(body[10..14].try_into()?);
+    Ok((Some((captured, waited)), &body[14..]))
+}
 
 pub const PORT: u16 = 47800;
 const MAX_FRAME: usize = 8 << 20;
@@ -36,6 +53,7 @@ pub struct Phone {
     /// Video decoder in use for each stream.
     pub decoder: [Option<&'static str>; 2],
     pub outbox: VecDeque<Value>,
+    pub latency: Latency,
     /// Bumped to drop the current connection.
     pub generation: u64,
 }
@@ -198,6 +216,7 @@ fn session(
     let mut mine = None; // generation once authenticated
     let started = std::time::Instant::now();
     let mut last_rx = std::time::Instant::now();
+    let mut pinged = None::<std::time::Instant>;
 
     let result = (|| -> Result<()> {
         loop {
@@ -233,12 +252,16 @@ fn session(
                     p.usb = usb;
                     // A new connection is never sharing its screen yet.
                     cfg.set("phone.screen", json!(false));
-                    p.outbox = VecDeque::from([json!({"welcome": true})]);
+                    p.outbox = VecDeque::from([json!({"welcome": true, "timing": true})]);
+                    p.latency = Latency::default();
                     continue;
                 };
                 match kind {
                     1 => {
                         let v: Value = serde_json::from_slice(&body)?;
+                        if let (Some(sent), Some(there)) = (v["pong"].as_i64(), v["t"].as_i64()) {
+                            phone.lock().unwrap().latency.pong(sent, there, latency::now_us());
+                        }
                         for (k, val) in v["set"].as_object().into_iter().flatten() {
                             if phone_may_set(k) {
                                 cfg.set(k, val.clone());
@@ -250,8 +273,12 @@ fn session(
                     }
                     2 if body.len() > 2 => {
                         let (id, hevc) = (body[0].min(1), body[1] & 1 != 0);
+                        let (timing, data) = video_payload(&body)?;
                         {
                             let mut p = phone.lock().unwrap();
+                            if let (0, Some((captured, waited))) = (id, timing) {
+                                p.latency.arrived(captured, waited, latency::now_us());
+                            }
                             p.rotation[id as usize] = (body[1] >> 1 & 3) as u16 * 90;
                             p.mirrored[id as usize] = body[1] & 8 != 0;
                         }
@@ -263,7 +290,7 @@ fn session(
                             decoders.insert(id, media::Decoder::new(hevc, cpu_only, latest)?);
                         }
                         let d = decoders.get_mut(&id).unwrap();
-                        d.push(&body[2..])?;
+                        d.push(data)?;
                         phone.lock().unwrap().decoder[id as usize] = Some(d.label());
                     }
                     3 => Mixer::push_phone(&audio, &body),
@@ -276,6 +303,10 @@ fn session(
                     ensure!(p.generation == g, "replaced or disconnected");
                     p.outbox.drain(..).collect()
                 };
+                if pinged.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                    pinged = Some(std::time::Instant::now());
+                    write_frame(&mut stream, 1, json!({"ping": latency::now_us()}).to_string().as_bytes())?;
+                }
                 for v in pending {
                     write_frame(&mut stream, 1, v.to_string().as_bytes())?;
                 }
@@ -299,6 +330,17 @@ fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_timing_is_optional() {
+        assert_eq!(video_payload(&[0, 1, 7, 8]).unwrap(), (None, &[7, 8][..]));
+        let mut body = vec![0, TIMED];
+        body.extend(123_456i64.to_be_bytes());
+        body.extend(789u32.to_be_bytes());
+        body.push(9);
+        assert_eq!(video_payload(&body).unwrap(), (Some((123_456, 789)), &[9][..]));
+        assert!(video_payload(&body[..6]).is_err());
+    }
+
     #[test]
     fn frames_split_across_reads() {
         let mut wire = Vec::new();

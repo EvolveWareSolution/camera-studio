@@ -230,6 +230,7 @@ impl Engine {
         let mut next_video = Instant::now();
         let mut next_audio = Instant::now();
         let mut paced: Option<Instant> = None;
+        let mut measured: Option<Instant> = None;
         let audio_step = Duration::from_micros((BLOCK * 1_000_000 / RATE) as u64);
         while !app.quit.load(Ordering::Relaxed) {
             let now = Instant::now();
@@ -249,6 +250,19 @@ impl Engine {
                 }
                 self.outputs();
                 self.render();
+                {
+                    let mut p = app.server.phone.lock().unwrap();
+                    let decoded = p.video[0].lock().unwrap().as_ref().map(|(_, t)| *t);
+                    if let Some(t) = decoded.filter(|t| measured != Some(*t)) {
+                        measured = Some(t);
+                        p.latency.composed(t.elapsed().as_micros().min(10_000_000) as u32);
+                    }
+                    if self.tick % u64::from(fps) == 0 && std::env::var_os("CAMERA_STUDIO_LOG_DELAY").is_some() {
+                        if let Some(d) = p.latency.summary() {
+                            eprintln!("{d}");
+                        }
+                    }
+                }
                 self.tick += 1;
                 let period = Duration::from_secs_f64(1.0 / fps as f64);
                 next_video += period;
@@ -774,9 +788,9 @@ impl Engine {
         }
 
         let composed = self.painter.label();
-        let (connected, decoder) = {
+        let (connected, decoder, delay) = {
             let p = app.server.phone.lock().unwrap();
-            (p.connected.clone(), p.decoder[0])
+            (p.connected.clone(), p.decoder[0], p.latency.summary().filter(|_| p.connected.is_some()))
         };
         let live = !self.streams.is_empty();
         let mut state = if live { "Live" } else if self.records.is_empty() { "Ready" } else { "Recording" }.to_string();
@@ -788,6 +802,9 @@ impl Engine {
             state = format!("{state} · decode: {d}");
         }
         state = format!("{state} · compose: {composed}");
+        if let Some(d) = delay {
+            state = format!("{state} · {d}");
+        }
         let anything = !cameras.is_empty() || layers.iter().any(|l| l.visible && l.kind != "camera" && l.kind != "screen") || self.sources.contains_key("screen");
         let mut v = app.view.lock().unwrap();
         v.preview = anything.then(|| self.canvas.clone());

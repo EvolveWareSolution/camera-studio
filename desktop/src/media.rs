@@ -63,6 +63,8 @@ const RGBA_APPSINK: &str = "video/x-raw,format=RGBA ! appsink name=out sync=fals
 const RGBA_SINK: &str = "videoconvert n-threads=4 ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 
 fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
+    // Only the phone's decoder is fed through an appsrc and timed.
+    let timed = pipe.src("in").is_ok();
     pipe.sink("out")?.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -72,6 +74,12 @@ fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                 if w > 0 && h > 0 && map.len() >= w * h * 4 {
+                    // The input was stamped with the running time when it was pushed.
+                    if let (true, Some(clock), Some(base), Some(pts)) = (timed, s.clock(), s.base_time(), buf.pts()) {
+                        if let Some(took) = clock.time().checked_sub(base).and_then(|t| t.checked_sub(pts)) {
+                            crate::latency::DECODE_US.store(took.useconds().min(10_000_000) as u32, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                     let f = Frame { w, h, data: map[..w * h * 4].to_vec() };
                     *latest.lock().unwrap() = Some((Arc::new(f), Instant::now()));
                 }

@@ -8,7 +8,7 @@ import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -31,7 +31,8 @@ data class Pairing(val host: String, val port: Int, val token: String, val finge
     }
 }
 
-private class Packet(val kind: Int, val body: ByteArray)
+/** [capturedUs] is the picture's capture time on the System.nanoTime clock, or -1. */
+private class Packet(val kind: Int, val body: ByteArray, val capturedUs: Long = -1)
 
 /**
  * TLS connection to the desktop app. The server's certificate is self-signed, so it is
@@ -44,7 +45,9 @@ class Link(
     private val onConnected: (Boolean) -> Unit,
     private val onMessage: (JSONObject) -> Unit,
 ) {
-    private val queue = LinkedBlockingQueue<Packet>()
+    private val queue = LinkedBlockingDeque<Packet>()
+    /** The computer understands capture times in video packets. */
+    @Volatile private var timing = false
     @Volatile private var closed = false
     @Volatile private var socket: SSLSocket? = null
     @Volatile var connected = false
@@ -89,11 +92,22 @@ class Link(
             val input = DataInputStream(s.inputStream.buffered())
             fun write(p: Packet) {
                 out.writeByte(p.kind)
-                out.writeInt(p.body.size)
-                out.write(p.body)
+                if (p.kind != 2 || !timing || p.capturedUs < 0) {
+                    out.writeInt(p.body.size)
+                    out.write(p.body)
+                    return
+                }
+                // Stream and flags, then the capture time and how long the picture stayed here.
+                out.writeInt(p.body.size + 12)
+                out.writeByte(p.body[0].toInt())
+                out.writeByte(p.body[1].toInt() or 16)
+                out.writeLong(p.capturedUs)
+                out.writeInt((System.nanoTime() / 1000 - p.capturedUs).coerceIn(0, 60_000_000).toInt())
+                out.write(p.body, 2, p.body.size - 2)
             }
             val hello = JSONObject().put("token", pairing.token).put("name", deviceName)
             queue.clear()
+            timing = false
             write(Packet(1, JSONObject().put("hello", hello).toString().toByteArray()))
             out.flush()
             val reader = thread(name = "link-read") {
@@ -105,7 +119,14 @@ class Link(
                         val body = ByteArray(size).also { input.readFully(it) }
                         if (kind != 1) continue
                         val json = JSONObject(String(body))
+                        if (json.has("ping")) {
+                            // Ahead of any waiting video, so the round trip stays short.
+                            val pong = JSONObject().put("pong", json.getLong("ping")).put("t", System.nanoTime() / 1000)
+                            queue.offerFirst(Packet(1, pong.toString().toByteArray()))
+                            continue
+                        }
                         if (json.has("welcome")) {
+                            timing = json.optBoolean("timing")
                             connected = true
                             needsKeyFrame = true
                             onConnected(true)
@@ -126,7 +147,7 @@ class Link(
 
     fun set(key: String, value: Any) = send(1, JSONObject().put("set", JSONObject().put(key, value)).toString().toByteArray())
 
-    fun video(stream: Int, hevc: Boolean, rotation: Int, mirrored: Boolean, keyFrame: Boolean, data: ByteArray) {
+    fun video(stream: Int, hevc: Boolean, rotation: Int, mirrored: Boolean, keyFrame: Boolean, capturedUs: Long, data: ByteArray) {
         if (!connected) return
         // A slow network must not build up delay: drop until the next key frame.
         // Keep only a few pictures waiting.
@@ -145,15 +166,15 @@ class Link(
         body[0] = stream.toByte()
         body[1] = flags.toByte()
         data.copyInto(body, 2)
-        send(2, body)
+        send(2, body, capturedUs)
     }
 
     fun audio(pcm: ByteArray) {
         if (queue.size < 200) send(3, pcm)
     }
 
-    private fun send(kind: Int, body: ByteArray) {
-        if (connected) queue.offer(Packet(kind, body))
+    private fun send(kind: Int, body: ByteArray, capturedUs: Long = -1) {
+        if (connected) queue.offer(Packet(kind, body, capturedUs))
     }
 
     fun close() {

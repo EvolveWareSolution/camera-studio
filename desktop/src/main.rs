@@ -9,6 +9,7 @@ mod engine;
 mod frame;
 mod gpu;
 mod gpufx;
+mod latency;
 mod nn;
 mod media;
 mod output;
