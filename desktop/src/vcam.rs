@@ -23,11 +23,8 @@ mod imp {
         pub fn open(w: usize, h: usize, fps: u32) -> Result<VirtualCam> {
             Ok(VirtualCam(Output::virtual_camera(&device().context("no loopback device")?, w, h, fps)?))
         }
-        /// `yuy2`: the same picture, already converted.
-        pub fn send(&mut self, f: &Frame, yuy2: Option<Vec<u8>>) {
-            if (f.w, f.h) == self.0.size {
-                self.0.yuy2(yuy2.unwrap_or_else(|| f.yuy2()));
-            }
+        pub fn send(&mut self, f: &Frame) {
+            self.0.video(f);
         }
         pub fn broken(&self, size: (usize, usize)) -> bool {
             self.0.size != size || self.0.error().is_some()
@@ -63,7 +60,7 @@ mod imp {
         pub fn open(_w: usize, _h: usize, _fps: u32) -> Result<VirtualCam> {
             Ok(VirtualCam { sender: None, wait: 0 })
         }
-        pub fn send(&mut self, f: &Frame, _yuy2: Option<Vec<u8>>) {
+        pub fn send(&mut self, f: &Frame) {
             if self.sender.is_none() {
                 // Retry about once a second until an app opens the camera.
                 if self.wait == 0 {

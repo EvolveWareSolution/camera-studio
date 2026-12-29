@@ -56,20 +56,10 @@ impl Output {
         Ok(Output { pipe, video, audio, size, finalize })
     }
 
-    /// Takes YUY2 as it is, so nothing converts colours here.
     #[cfg(not(windows))]
     pub fn virtual_camera(dev: &str, w: usize, h: usize, fps: u32) -> Result<Output> {
-        let d = format!(
-            "appsrc name=v is-live=true format=time do-timestamp=true caps=video/x-raw,format=YUY2,width={w},height={h},framerate={fps}/1,colorimetry=bt709 ! queue max-size-buffers=1 leaky=downstream ! v4l2sink device={dev} sync=false"
-        );
+        let d = format!("{} ! video/x-raw,format=YUY2 ! v4l2sink device={dev} sync=false", video_src(w, h, fps).replace("max-size-buffers=8", "max-size-buffers=1"));
         Output::start(d, (w, h), false, false)
-    }
-
-    #[cfg(not(windows))]
-    pub fn yuy2(&self, data: Vec<u8>) {
-        if data.len() == self.size.0 * self.size.1 * 2 {
-            let _ = self.video.push_buffer(gst::Buffer::from_slice(data));
-        }
     }
 
     pub fn record(cfg: &Config, path: PathBuf, w: usize, h: usize, fps: u32) -> Result<Output> {

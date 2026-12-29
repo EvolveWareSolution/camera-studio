@@ -85,17 +85,12 @@ impl Painter {
     }
 
     pub fn paint(&mut self, w: usize, h: usize, ops: &[Op], cpu_only: bool) -> Frame {
-        self.paint_with(w, h, ops, cpu_only, false).0
-    }
-
-    /// `paint`, with the picture also as YUY2 when asked for.
-    pub fn paint_with(&mut self, w: usize, h: usize, ops: &[Op], cpu_only: bool, yuy2: bool) -> (Frame, Option<Vec<u8>>) {
         self.used_gpu = false;
         if let Some(gpu) = self.gpu(cpu_only) {
-            match gpu.paint_with(w, h, ops, yuy2) {
-                Ok(done) => {
+            match gpu.paint(w, h, ops) {
+                Ok(f) => {
                     self.used_gpu = true;
-                    return done;
+                    return f;
                 }
                 Err(e) => {
                     eprintln!("GPU compositing failed, using the CPU: {e:#}");
@@ -103,9 +98,7 @@ impl Painter {
                 }
             }
         }
-        let frame = paint_cpu(w, h, ops);
-        let yuv = (yuy2 && w % 2 == 0).then(|| frame.yuy2());
-        (frame, yuv)
+        paint_cpu(w, h, ops)
     }
 
     /// Stop using the GPU after it failed outside `paint`.
