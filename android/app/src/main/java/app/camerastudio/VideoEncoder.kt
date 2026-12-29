@@ -27,6 +27,7 @@ class VideoEncoder(
     private val flipper: FrameFlipper?
     @Volatile private var mirrored = false
     @Volatile private var running = true
+    private val rate: AdaptiveBitrate
 
     init {
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -52,7 +53,9 @@ class VideoEncoder(
                 height >= 1080 -> if (fps > 30) 30_000_000 else 20_000_000
                 else -> 12_000_000
             }
-            format.setInteger(MediaFormat.KEY_BIT_RATE, video.bitrateRange.clamp(bitrate))
+            val best = video.bitrateRange.clamp(bitrate)
+            rate = AdaptiveBitrate(best, maxOf(best / 4, video.bitrateRange.lower), link.drops)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, best)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoderSurface = codec.createInputSurface()
             codec.start()
@@ -86,6 +89,9 @@ class VideoEncoder(
                     link.needsKeyFrame = false
                     codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
                 }
+                rate.update(link.drops, SystemClock.elapsedRealtime())?.let {
+                    codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, it) })
+                }
                 val index = codec.dequeueOutputBuffer(info, 20_000)
                 if (index < 0) continue
                 val buffer = codec.getOutputBuffer(index)!!
@@ -116,7 +122,7 @@ class VideoEncoder(
     private fun capturedAt(pts: Long): Long {
         val now = System.nanoTime() / 1000
         val age = listOf(now - pts, SystemClock.elapsedRealtimeNanos() / 1000 - pts)
-            .filter { it in 0..2_000_000 }
+            .filter { it in 0L..2_000_000L }
             .minOrNull() ?: return -1
         return now - age
     }
@@ -128,5 +134,30 @@ class VideoEncoder(
         runCatching { codec.stop() }
         codec.release()
         encoderSurface.release()
+    }
+}
+
+/**
+ * Lowers the bitrate quickly when the link cannot keep up and raises it slowly
+ * after a quiet spell, between [lowest] and [highest] bits per second.
+ */
+private class AdaptiveBitrate(private val highest: Int, private val lowest: Int, private var seen: Int) {
+    private var current = highest
+    private var changedAt = 0L
+
+    /** The new bitrate, or null when it stays as it is. */
+    fun update(drops: Int, now: Long): Int? {
+        val next = when {
+            // One cut a second at most: a single stall drops several times.
+            drops != seen && now - changedAt >= 1000 -> (current * 0.75).toInt()
+            drops == seen && now - changedAt >= 5000 -> (current * 1.1).toInt()
+            else -> return null
+        }.coerceIn(lowest, highest)
+        seen = drops
+        // Drops at the lowest rate also restart the quiet spell.
+        changedAt = now
+        if (next == current) return null
+        current = next
+        return next
     }
 }

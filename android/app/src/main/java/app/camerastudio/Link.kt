@@ -56,6 +56,9 @@ class Link(
     @Volatile var needsKeyFrame = false
     /** Per stream: pictures were dropped, so send nothing until the next key frame. */
     private val waiting = BooleanArray(2)
+    /** How many times waiting video had to be thrown away: the link is too slow. */
+    @Volatile var drops = 0
+        private set
 
     private val trust = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = throw CertificateException()
@@ -154,6 +157,7 @@ class Link(
         if (queue.count { it.kind == 2 } > 10) {
             queue.removeIf { it.kind == 2 }
             waiting.fill(true)
+            drops++
             needsKeyFrame = true
         }
         // The pictures in between build on the dropped ones and would look broken.
