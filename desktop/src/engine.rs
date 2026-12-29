@@ -163,6 +163,29 @@ fn size_of(cfg: &Config) -> (usize, usize) {
         _ => (1280, 720),
     }
 }
+/// Move the next composing time a little towards "shortly after a phone picture
+/// arrives". Composing on an unrelated clock lands next to the arrival time now
+/// and then, which shows one picture twice and skips the next: a visible stutter.
+fn paced_tick(next: Instant, arrival: Instant, period: Duration) -> Instant {
+    let p = period.as_secs_f64();
+    let goal = arrival + period.mul_f64(0.4);
+    let ahead = match next.checked_duration_since(goal) {
+        Some(d) => d.as_secs_f64(),
+        None => -goal.duration_since(next).as_secs_f64(),
+    };
+    // Distance to the nearest matching point, between -p/2 and p/2.
+    let mut error = ahead.rem_euclid(p);
+    if error > p / 2.0 {
+        error -= p;
+    }
+    let step = Duration::from_secs_f64(error.abs() * 0.1);
+    if error > 0.0 {
+        next - step
+    } else {
+        next + step
+    }
+}
+
 fn fps_of(cfg: &Config) -> u32 {
     cfg.text("video.fps").split(' ').next().and_then(|s| s.parse().ok()).unwrap_or(30)
 }
@@ -206,6 +229,7 @@ impl Engine {
         let cfg = app.cfg.clone();
         let mut next_video = Instant::now();
         let mut next_audio = Instant::now();
+        let mut paced: Option<Instant> = None;
         let audio_step = Duration::from_micros((BLOCK * 1_000_000 / RATE) as u64);
         while !app.quit.load(Ordering::Relaxed) {
             let now = Instant::now();
@@ -226,7 +250,14 @@ impl Engine {
                 self.outputs();
                 self.render();
                 self.tick += 1;
-                next_video += Duration::from_secs_f64(1.0 / fps as f64);
+                let period = Duration::from_secs_f64(1.0 / fps as f64);
+                next_video += period;
+                // Stay just behind the phone, so each of its pictures is shown once.
+                let arrived = app.server.phone.lock().unwrap().video[0].lock().unwrap().as_ref().map(|(_, t)| *t);
+                if let Some(at) = arrived.filter(|a| paced != Some(*a) && a.elapsed() < period * 3) {
+                    next_video = paced_tick(next_video, at, period);
+                    paced = Some(at);
+                }
                 next_video = next_video.max(now);
             }
             std::thread::sleep(next_video.min(next_audio).saturating_duration_since(Instant::now()));
@@ -814,3 +845,26 @@ pub fn save_stream_field(k: &str, v: &str) {
     save_json("stream.json", &m);
 }
 
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn composing_settles_behind_the_arriving_pictures() {
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let phone = period.mul_f64(1.0005); // the two clocks never agree exactly
+        let start = Instant::now();
+        // Start in the worst place: right on top of the arrivals.
+        let mut next = start;
+        for i in 0..600u32 {
+            let jitter = Duration::from_micros(u64::from(i * 7919 % 2000));
+            let arrival = start + phone * i + jitter;
+            next = paced_tick(next + period, arrival, period);
+            if i > 300 {
+                let after = next.duration_since(arrival).as_secs_f64() / period.as_secs_f64();
+                assert!((after.rem_euclid(1.0) - 0.4).abs() < 0.2, "{i}: {after}");
+            }
+        }
+    }
+}
