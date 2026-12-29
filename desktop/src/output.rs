@@ -56,10 +56,23 @@ impl Output {
         Ok(Output { pipe, video, audio, size, finalize })
     }
 
+    /// Takes YUY2 as it is, so nothing converts colours here.
     #[cfg(not(windows))]
-    pub fn virtual_camera(dev: &str, w: usize, h: usize, fps: u32) -> Result<Output> {
-        let d = format!("{} ! video/x-raw,format=YUY2 ! v4l2sink device={dev} sync=false", video_src(w, h, fps).replace("max-size-buffers=8", "max-size-buffers=1").replace("! videoconvert", "! videoconvert n-threads=4"));
+    pub fn virtual_camera(dev: &str, w: usize, h: usize, fps: u32, yuy2: bool) -> Result<Output> {
+        // `videoconvert` stays in both cases: it passes YUY2 through untouched, and
+        // without it some players never saw the camera. No colorimetry is forced.
+        let mut d = format!("{} ! video/x-raw,format=YUY2 ! v4l2sink device={dev} sync=false", video_src(w, h, fps).replace("max-size-buffers=8", "max-size-buffers=1").replace("! videoconvert", "! videoconvert n-threads=4"));
+        if yuy2 {
+            d = d.replace("format=RGBA", "format=YUY2");
+        }
         Output::start(d, (w, h), false, false)
+    }
+
+    #[cfg(not(windows))]
+    pub fn yuy2(&self, data: Vec<u8>) {
+        if data.len() == self.size.0 * self.size.1 * 2 {
+            let _ = self.video.push_buffer(gst::Buffer::from_slice(data));
+        }
     }
 
     pub fn record(cfg: &Config, path: PathBuf, w: usize, h: usize, fps: u32) -> Result<Output> {

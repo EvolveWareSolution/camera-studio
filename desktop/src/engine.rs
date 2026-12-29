@@ -765,10 +765,14 @@ impl Engine {
                 ops.push(Op::Draw { src: old.clone(), rect: full, view: View::default(), opacity: 1.0 - t });
             }
         }
-        self.canvas = Arc::new(self.painter.paint(w, h, &ops, cpu_only));
+        // With CAMERA_STUDIO_VCAM_GPU=1 the painter converts for the virtual camera
+        // while the picture is still on the GPU.
+        let yuy2 = self.vcam.as_ref().is_some_and(VirtualCam::wants_yuy2);
+        let (canvas, yuv) = self.painter.paint_with(w, h, &ops, cpu_only, yuy2);
+        self.canvas = Arc::new(canvas);
 
         if let Some(v) = &mut self.vcam {
-            v.send(&self.canvas);
+            v.send(&self.canvas, yuv);
         }
         let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
             let (pw, ph) = portrait_size(w, h);

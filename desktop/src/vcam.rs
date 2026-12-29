@@ -18,16 +18,34 @@ mod imp {
     pub fn ready() -> bool {
         device().is_some()
     }
-    pub struct VirtualCam(Output);
+    pub struct VirtualCam {
+        out: Output,
+        /// The pipeline is fed YUY2 made on the GPU, not RGBA.
+        yuy2: bool,
+    }
+    /// Opt-in while it has not been proven with every driver and player.
+    fn gpu_conversion() -> bool {
+        std::env::var_os("CAMERA_STUDIO_VCAM_GPU").is_some_and(|v| v == "1")
+    }
     impl VirtualCam {
         pub fn open(w: usize, h: usize, fps: u32) -> Result<VirtualCam> {
-            Ok(VirtualCam(Output::virtual_camera(&device().context("no loopback device")?, w, h, fps)?))
+            let yuy2 = gpu_conversion() && w % 2 == 0;
+            let out = Output::virtual_camera(&device().context("no loopback device")?, w, h, fps, yuy2)?;
+            Ok(VirtualCam { out, yuy2 })
         }
-        pub fn send(&mut self, f: &Frame) {
-            self.0.video(f);
+        /// True when `send` should be given the picture as YUY2 too.
+        pub fn wants_yuy2(&self) -> bool {
+            self.yuy2
+        }
+        pub fn send(&mut self, f: &Frame, yuy2: Option<Vec<u8>>) {
+            if !self.yuy2 {
+                self.out.video(f);
+            } else if (f.w, f.h) == self.out.size {
+                self.out.yuy2(yuy2.unwrap_or_else(|| f.yuy2()));
+            }
         }
         pub fn broken(&self, size: (usize, usize)) -> bool {
-            self.0.size != size || self.0.error().is_some()
+            self.out.size != size || self.out.error().is_some()
         }
     }
     /// Loads v4l2loopback through polkit; the user is asked for a password.
@@ -60,7 +78,10 @@ mod imp {
         pub fn open(_w: usize, _h: usize, _fps: u32) -> Result<VirtualCam> {
             Ok(VirtualCam { sender: None, wait: 0 })
         }
-        pub fn send(&mut self, f: &Frame) {
+        pub fn wants_yuy2(&self) -> bool {
+            false
+        }
+        pub fn send(&mut self, f: &Frame, _yuy2: Option<Vec<u8>>) {
             if self.sender.is_none() {
                 // Retry about once a second until an app opens the camera.
                 if self.wait == 0 {
