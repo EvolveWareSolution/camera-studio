@@ -103,6 +103,8 @@ struct Cache {
 }
 
 pub struct Gpu {
+    /// Adapter and driver, for `--doctor`.
+    pub name: String,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
@@ -193,7 +195,7 @@ impl Gpu {
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let blank = texture(&device, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
-        Ok(Gpu { device, queue, pipeline, yuy2, sampler, blank, cache: Default::default(), failed })
+        Ok(Gpu { name: format!("{} ({:?}) {}", info.name, info.backend, info.driver_info), device, queue, pipeline, yuy2, sampler, blank, cache: Default::default(), failed })
     }
 
     pub fn usable(&self) -> Result<()> {

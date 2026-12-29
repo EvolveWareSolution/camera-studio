@@ -207,6 +207,13 @@ Then load the module (step 2). The private key must not have a passphrase, or au
 
 **Still not loading?** Include the output of `sudo modprobe v4l2loopback` and `sudo dmesg | tail -20` in an issue.
 
+### Finding where video is slow
+
+```sh
+camera-studio --diagnose   # close the app first; checks and benchmarks, saved to camera-studio-report.txt
+camera-studio --stats      # one line of counters per second while you use the app
+```
+
 ## Limits
 
 - Chat overlay reads Twitch only.

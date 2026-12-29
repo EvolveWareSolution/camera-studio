@@ -282,6 +282,9 @@ fn session(
                             p.rotation[id as usize] = (body[1] >> 1 & 3) as u16 * 90;
                             p.mirrored[id as usize] = body[1] & 8 != 0;
                         }
+                        if id == 0 {
+                            crate::stats::RECEIVED.add(body.len() - 2);
+                        }
                         let cpu_only = cfg.text("video.decoder") == "CPU";
                         if decoders.get(&id).is_none_or(|d| d.hevc != hevc || d.cpu_only != cpu_only) {
                             // Free the old hardware decoder first; some GPUs allow only a few.

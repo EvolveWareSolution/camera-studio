@@ -97,6 +97,9 @@ struct Engine {
     sent_phone: Value,
     autostart: Option<bool>,
     tick: u64,
+    meter: crate::stats::Meter,
+    /// Identity of the camera frame in the last picture.
+    camera: usize,
 }
 
 /// The camera picture after the effects, wherever it was made.
@@ -221,6 +224,8 @@ impl Engine {
             sent_phone: Value::Null,
             autostart: None,
             tick: 0,
+            meter: crate::stats::Meter::new(),
+            camera: 0,
         }
     }
 
@@ -249,6 +254,7 @@ impl Engine {
                     self.reconcile();
                 }
                 self.outputs();
+                let started = Instant::now();
                 self.render();
                 {
                     let mut p = app.server.phone.lock().unwrap();
@@ -263,6 +269,8 @@ impl Engine {
                         }
                     }
                 }
+                let what = format!("{}p, compose {}", self.canvas.h, self.painter.label());
+                self.meter.frame(self.camera, started.elapsed(), fps, &what);
                 self.tick += 1;
                 let period = Duration::from_secs_f64(1.0 / fps as f64);
                 next_video += period;
@@ -791,6 +799,7 @@ impl Engine {
             }
         }
 
+        self.camera = cameras.first().map_or(0, |c| Arc::as_ptr(&c.frame) as usize);
         let composed = self.painter.label();
         let (connected, decoder, delay) = {
             let p = app.server.phone.lock().unwrap();

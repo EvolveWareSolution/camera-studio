@@ -62,7 +62,8 @@ impl Drop for Pipe {
 const RGBA_APPSINK: &str = "video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 const RGBA_SINK: &str = "videoconvert n-threads=4 ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 
-fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
+/// `meter`: the phone video decoder counts its pictures.
+fn collect(pipe: &Pipe, latest: Latest, meter: bool) -> Result<()> {
     // Only the phone's decoder is fed through an appsrc and timed.
     let timed = pipe.src("in").is_ok();
     pipe.sink("out")?.set_callbacks(
@@ -82,6 +83,9 @@ fn collect(pipe: &Pipe, latest: Latest) -> Result<()> {
                     }
                     let f = Frame { w, h, data: map[..w * h * 4].to_vec() };
                     *latest.lock().unwrap() = Some((Arc::new(f), Instant::now()));
+                    if meter {
+                        crate::stats::DECODED.add(0);
+                    }
                 }
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -138,6 +142,11 @@ fn candidates(hevc: bool, cpu_only: bool) -> Vec<Candidate> {
     add("NVDEC, CPU colour", &[&nv], format!("{nv} ! {cpu_colour}"));
     list.push(Candidate { label: "CPU", chain: format!("avdec_{c} max-threads=2 ! videoconvert n-threads=4") });
     list
+}
+
+/// Every decoder this computer can try, for `--bench`.
+pub fn decoder_chains(hevc: bool) -> Vec<(&'static str, String)> {
+    candidates(hevc, false).into_iter().map(|c| (c.label, c.chain)).collect()
 }
 
 /// True for an access unit a fresh decoder can start from (it carries the parameter sets).
@@ -212,7 +221,9 @@ impl Decoder {
         if self.behind && starts_stream(self.hevc, data) {
             self.behind = false;
         }
-        if !self.behind {
+        if self.behind {
+            crate::stats::SKIPPED.add(0);
+        } else {
             let _ = self.src.push_buffer(gst::Buffer::from_slice(data.to_vec()));
         }
         // Skipped input counts too, so that a stuck decoder is still replaced.
@@ -231,7 +242,7 @@ fn open(hevc: bool, list: &[Candidate], from: usize, latest: &Latest) -> Result<
                 "appsrc name=in is-live=true format=time do-timestamp=true max-buffers=15 max-bytes=0 leaky-type=downstream caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {} ! {RGBA_APPSINK}",
                 c.chain
             ))?;
-            collect(&pipe, latest.clone())?;
+            collect(&pipe, latest.clone(), true)?;
             let src = pipe.src("in")?;
             pipe.play()?;
             Ok((pipe, src))
@@ -277,7 +288,7 @@ pub fn webcam(latest: Latest) -> Result<Pipe> {
     #[cfg(windows)]
     let source = "mfvideosrc".to_string();
     let pipe = Pipe::launch(&format!("{source} ! decodebin ! {RGBA_SINK}"))?;
-    collect(&pipe, latest)?;
+    collect(&pipe, latest, false)?;
     pipe.play()?;
     Ok(pipe)
 }
@@ -305,7 +316,7 @@ pub fn dslr(latest: Latest) -> Result<Pipe> {
         }
     };
     pipe.child = Some(child);
-    collect(&pipe, latest)?;
+    collect(&pipe, latest, false)?;
     pipe.play()?;
     Ok(pipe)
 }
@@ -313,7 +324,7 @@ pub fn dslr(latest: Latest) -> Result<Pipe> {
 #[cfg(windows)]
 pub fn screen(latest: Latest) -> Result<(Pipe, ScreenHandle)> {
     let pipe = Pipe::launch(&format!("d3d11screencapturesrc show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate=30/1 ! d3d11download ! {RGBA_SINK}"))?;
-    collect(&pipe, latest)?;
+    collect(&pipe, latest, false)?;
     pipe.play()?;
     Ok((pipe, ()))
 }
@@ -330,7 +341,7 @@ pub fn screen(latest: Latest) -> Result<(Pipe, ScreenHandle)> {
         (format!("ximagesrc use-damage=false ! video/x-raw,framerate=30/1 ! {RGBA_SINK}"), None)
     };
     let pipe = Pipe::launch(&desc)?;
-    collect(&pipe, latest)?;
+    collect(&pipe, latest, false)?;
     pipe.play()?;
     Ok((pipe, fd))
 }

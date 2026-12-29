@@ -4,6 +4,7 @@
 mod audio;
 mod compose;
 mod config;
+mod diag;
 mod effects;
 mod engine;
 mod frame;
@@ -17,6 +18,7 @@ mod platform;
 mod scene;
 mod server;
 mod services;
+mod stats;
 mod text;
 mod ui;
 mod vcam;
@@ -25,6 +27,13 @@ mod vcam_win;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+const HELP: &str = "camera-studio [option]
+  --stats      open the app and print one line of counters per second
+  --headless   no window (add --stats to watch the video path)
+  --doctor     check the computer, decoders and the virtual camera
+  --bench      time every stage of the picture at 720p, 1080p and 4K
+  --diagnose   --doctor and --bench, saved to camera-studio-report.txt";
 
 fn main() -> anyhow::Result<()> {
     // The Windows installer ships GStreamer's plugins next to the executable.
@@ -36,6 +45,26 @@ fn main() -> anyhow::Result<()> {
     gstreamer::init()?;
     let cfg = Arc::new(config::Config::load());
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    if has("--help") || has("-h") {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if has("--doctor") || has("--bench") || has("--diagnose") {
+        let mut report = diag::Report::default();
+        if has("--doctor") || has("--diagnose") {
+            diag::doctor(&mut report, &cfg);
+        }
+        if has("--bench") || has("--diagnose") {
+            diag::bench(&mut report);
+        }
+        if has("--diagnose") {
+            std::fs::write("camera-studio-report.txt", &report.0)?;
+            println!("\nSaved to camera-studio-report.txt");
+        }
+        return Ok(());
+    }
+    stats::ON.store(has("--stats"), Ordering::Relaxed);
     let port = server::PORT;
     let (app, engine) = engine::start(cfg.clone(), port)?;
 

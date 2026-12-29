@@ -4,6 +4,7 @@ use crate::gpu::Gpu;
 use crate::nn::Net;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use tract_onnx::prelude::*;
 
@@ -165,6 +166,33 @@ fn segment(m: &Onnx, f: &Frame) -> TractResult<Vec<f32>> {
     let out = m.run(tvec!(t.into()))?;
     let v: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
     Ok(normalize(&v))
+}
+
+/// Time of one run of each model, on the GPU and on the processor.
+pub fn bench_models(f: &Frame) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add = |what: &str, ok: bool, start: Instant| {
+        out.push(if ok { format!("{what:24} {:6.1} ms", start.elapsed().as_secs_f32() * 1000.0) } else { format!("{what:24} does not work") });
+    };
+    let face = "face_detection_short_range.tflite";
+    let gpu = || Gpu::shared();
+    let net = gpu().and_then(|g| Net::load(g, &model_path("u2netp.onnx"), 3, SEG));
+    let input = seg_input(f);
+    let ok = net.as_ref().is_ok_and(|n| n.run(&input).is_ok());
+    let start = Instant::now();
+    add("background model, GPU", ok && net.as_ref().is_ok_and(|n| n.run(&input).is_ok()), start);
+    let tract = load_seg();
+    let start = Instant::now();
+    add("background model, CPU", tract.as_ref().is_ok_and(|m| segment(m, f).is_ok()), start);
+    let net = gpu().and_then(|g| Net::load_tflite(g, &model_path(face)));
+    let input = face_input(f);
+    let ok = net.as_ref().is_ok_and(|n| n.run(&input).is_ok());
+    let start = Instant::now();
+    add("face model, GPU", ok && net.as_ref().is_ok_and(|n| n.run(&input).is_ok()), start);
+    let tract = load_face();
+    let start = Instant::now();
+    add("face model, CPU", tract.as_ref().is_ok_and(|m| detect(m, f).is_ok()), start);
+    out
 }
 
 /// SSD anchors of BlazeFace short range: 16x16 grid x2 and 8x8 grid x6.
