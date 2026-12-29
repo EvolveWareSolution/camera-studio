@@ -51,6 +51,8 @@ class Link(
         private set
     /** Set after video was dropped: the decoder needs a key frame to recover. */
     @Volatile var needsKeyFrame = false
+    /** Per stream: pictures were dropped, so send nothing until the next key frame. */
+    private val waiting = BooleanArray(2)
 
     private val trust = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = throw CertificateException()
@@ -127,10 +129,16 @@ class Link(
     fun video(stream: Int, hevc: Boolean, rotation: Int, mirrored: Boolean, keyFrame: Boolean, data: ByteArray) {
         if (!connected) return
         // A slow network must not build up delay: drop until the next key frame.
-        // Keep at most about 0.2 s of video waiting.
-        if (queue.count { it.kind == 2 } > 6) {
+        // Keep only a few pictures waiting.
+        if (queue.count { it.kind == 2 } > 10) {
             queue.removeIf { it.kind == 2 }
+            waiting.fill(true)
             needsKeyFrame = true
+        }
+        // The pictures in between build on the dropped ones and would look broken.
+        if (waiting[stream]) {
+            if (!keyFrame) return
+            waiting[stream] = false
         }
         val flags = (if (hevc) 1 else 0) or ((rotation / 90 and 3) shl 1) or (if (mirrored) 8 else 0)
         val body = ByteArray(data.size + 2)

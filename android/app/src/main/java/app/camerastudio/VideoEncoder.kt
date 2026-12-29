@@ -47,9 +47,9 @@ class VideoEncoder(
             // The main camera gets a fixed rate per resolution; extra streams stay small.
             val bitrate = when {
                 stream != 0 -> width * height * fps / 6
-                height >= 2160 -> 160_000_000
-                height >= 1080 -> 60_000_000
-                else -> 40_000_000
+                height >= 2160 -> 60_000_000
+                height >= 1080 -> if (fps > 30) 30_000_000 else 20_000_000
+                else -> 12_000_000
             }
             format.setInteger(MediaFormat.KEY_BIT_RATE, video.bitrateRange.clamp(bitrate))
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)

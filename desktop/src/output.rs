@@ -58,7 +58,7 @@ impl Output {
 
     #[cfg(not(windows))]
     pub fn virtual_camera(dev: &str, w: usize, h: usize, fps: u32) -> Result<Output> {
-        let d = format!("{} ! video/x-raw,format=YUY2 ! v4l2sink device={dev} sync=false", video_src(w, h, fps).replace("max-size-buffers=8", "max-size-buffers=1"));
+        let d = format!("{} ! video/x-raw,format=YUY2 ! v4l2sink device={dev} sync=false", video_src(w, h, fps).replace("max-size-buffers=8", "max-size-buffers=1").replace("! videoconvert", "! videoconvert n-threads=4"));
         Output::start(d, (w, h), false, false)
     }
 

@@ -157,6 +157,8 @@ pub struct Decoder {
     unanswered: u32,
     since: Instant,
     wait_start: bool,
+    /// The decoder fell behind; input is skipped up to the next key frame.
+    behind: bool,
 }
 
 impl Decoder {
@@ -167,7 +169,7 @@ impl Decoder {
     fn with(hevc: bool, cpu_only: bool, list: Vec<Candidate>, latest: Latest) -> Result<Decoder> {
         let (at, pipe, src) = open(hevc, &list, 0, &latest)?;
         let seen = latest.lock().unwrap().as_ref().map(|f| f.1);
-        Ok(Decoder { hevc, cpu_only, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true })
+        Ok(Decoder { hevc, cpu_only, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true, behind: false })
     }
 
     /// Name of the decoder in use, for the status line.
@@ -197,7 +199,15 @@ impl Decoder {
             }
             (self.wait_start, self.since) = (false, Instant::now());
         }
-        let _ = self.src.push_buffer(gst::Buffer::from_slice(data.to_vec()));
+        // A full queue would drop single pictures, and those after them would look broken.
+        self.behind |= self.src.property::<u64>("current-level-buffers") >= 12;
+        if self.behind && starts_stream(self.hevc, data) {
+            self.behind = false;
+        }
+        if !self.behind {
+            let _ = self.src.push_buffer(gst::Buffer::from_slice(data.to_vec()));
+        }
+        // Skipped input counts too, so that a stuck decoder is still replaced.
         self.unanswered += 1;
         Ok(())
     }
