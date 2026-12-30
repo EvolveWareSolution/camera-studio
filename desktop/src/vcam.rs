@@ -8,6 +8,7 @@ pub const SETUP_HINT: &str = "Virtual camera is not set up: Settings, Devices, R
 mod imp {
     use super::*;
     use crate::output::Output;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn device() -> Option<String> {
         std::fs::read_dir("/sys/class/video4linux").ok()?.flatten().find_map(|e| {
@@ -23,9 +24,12 @@ mod imp {
         /// The pipeline is fed YUY2 made on the GPU, not RGBA.
         yuy2: bool,
     }
-    /// Opt-in while it has not been proven with every driver and player.
+    /// Set once the camera failed while fed YUY2; it is then fed RGBA as before.
+    static YUY2_FAILED: AtomicBool = AtomicBool::new(false);
+
+    /// On unless `CAMERA_STUDIO_VCAM_GPU=0`.
     fn gpu_conversion() -> bool {
-        std::env::var_os("CAMERA_STUDIO_VCAM_GPU").is_some_and(|v| v == "1")
+        !YUY2_FAILED.load(Ordering::Relaxed) && std::env::var_os("CAMERA_STUDIO_VCAM_GPU").is_none_or(|v| v != "0")
     }
     impl VirtualCam {
         pub fn open(w: usize, h: usize, fps: u32) -> Result<VirtualCam> {
@@ -45,7 +49,12 @@ mod imp {
             }
         }
         pub fn broken(&self, size: (usize, usize)) -> bool {
-            self.out.size != size || self.out.error().is_some()
+            let error = self.out.error();
+            if let (true, Some(e)) = (self.yuy2, &error) {
+                eprintln!("virtual camera failed ({e}); converting the colour as before");
+                YUY2_FAILED.store(true, Ordering::Relaxed);
+            }
+            self.out.size != size || error.is_some()
         }
     }
     /// Loads v4l2loopback through polkit; the user is asked for a password.

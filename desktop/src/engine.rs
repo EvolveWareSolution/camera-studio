@@ -773,8 +773,7 @@ impl Engine {
                 ops.push(Op::Draw { src: old.clone(), rect: full, view: View::default(), opacity: 1.0 - t });
             }
         }
-        // With CAMERA_STUDIO_VCAM_GPU=1 the painter converts for the virtual camera
-        // while the picture is still on the GPU.
+        // The painter converts for the virtual camera while the picture is still on the GPU.
         let yuy2 = self.vcam.as_ref().is_some_and(VirtualCam::wants_yuy2);
         let (canvas, yuv) = self.painter.paint_with(w, h, &ops, cpu_only, yuy2);
         self.canvas = Arc::new(canvas);

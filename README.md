@@ -129,8 +129,8 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
 - Settings > Video > Picture processing: "Auto" puts the picture together on the GPU (Vulkan, Direct3D 12 or
   OpenGL) and falls back to the CPU. This covers the effects, the background and face models and turning the
   picture.
-- Linux virtual camera: colour conversion on the GPU is experimental and off by default. Start the program with
-  `CAMERA_STUDIO_VCAM_GPU=1` to try it, and check that the camera still appears in the applications you use.
+- Linux virtual camera: its colour conversion runs on the GPU too. If an application stops seeing the camera,
+  start the program with `CAMERA_STUDIO_VCAM_GPU=0`.
   Developers can compare the two paths with `CAMERA_STUDIO_GPU_TESTS=1 cargo test --release`.
 - With "Keep running in the tray" on, closing hides the window. GNOME needs the AppIndicator
   extension to show the tray icon; without it, turn this setting off.
