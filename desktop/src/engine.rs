@@ -784,7 +784,7 @@ impl Engine {
         }
         let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
             let (pw, ph) = portrait_size(w, h);
-            self.painter.paint(pw, ph, &[draw(&self.canvas, [0, 0, pw as i32, ph as i32], View::default())], cpu_only)
+            Arc::new(self.painter.paint(pw, ph, &[draw(&self.canvas, [0, 0, pw as i32, ph as i32], View::default())], cpu_only))
         });
         for (name, o) in self.records.iter().chain(&self.streams) {
             match name.as_str() {
@@ -792,7 +792,7 @@ impl Engine {
                 n => match cameras.iter().find(|c| c.name == n) {
                     Some(c) => {
                         let (ow, oh) = o.size;
-                        o.video(&self.painter.paint(ow, oh, &[draw(&c.frame, [0, 0, ow as i32, oh as i32], c.view())], cpu_only));
+                        o.video(&Arc::new(self.painter.paint(ow, oh, &[draw(&c.frame, [0, 0, ow as i32, oh as i32], c.view())], cpu_only)));
                     }
                     None => o.video(&self.canvas),
                 },
@@ -850,7 +850,7 @@ fn portrait_size(_w: usize, h: usize) -> (usize, usize) {
 /// Still images and animated GIFs, with per-frame delays in milliseconds.
 fn load_image(path: &str) -> Vec<(Shared, u32)> {
     use image::AnimationDecoder;
-    let to = |i: image::RgbaImage| Arc::new(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw() });
+    let to = |i: image::RgbaImage| Arc::new(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw().into() });
     if path.to_lowercase().ends_with(".gif") {
         if let Ok(file) = std::fs::File::open(path) {
             if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)) {

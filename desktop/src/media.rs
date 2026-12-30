@@ -1,5 +1,5 @@
 //! Every capture path ends in an appsink that keeps only the latest RGBA frame.
-use crate::frame::{Frame, Shared};
+use crate::frame::{Frame, Pixels, Shared};
 use anyhow::{anyhow, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -73,15 +73,17 @@ fn collect(pipe: &Pipe, latest: Latest, meter: bool) -> Result<()> {
                 let st = sample.caps().and_then(|c| c.structure(0)).ok_or(gst::FlowError::Error)?;
                 let (w, h) = (st.get::<i32>("width").unwrap_or(0) as usize, st.get::<i32>("height").unwrap_or(0) as usize);
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
-                let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                if w > 0 && h > 0 && map.len() >= w * h * 4 {
+                if w > 0 && h > 0 && buf.size() >= w * h * 4 {
                     // The input was stamped with the running time when it was pushed.
                     if let (true, Some(clock), Some(base), Some(pts)) = (timed, s.clock(), s.base_time(), buf.pts()) {
                         if let Some(took) = clock.time().checked_sub(base).and_then(|t| t.checked_sub(pts)) {
                             crate::latency::DECODE_US.store(took.useconds().min(10_000_000) as u32, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    let f = Frame { w, h, data: map[..w * h * 4].to_vec() };
+                    // Exactly one tightly packed picture: keep GStreamer's buffer, no copy.
+                    let map = sample.buffer_owned().ok_or(gst::FlowError::Error)?.into_mapped_buffer_readable().map_err(|_| gst::FlowError::Error)?;
+                    let data = if map.size() == w * h * 4 { Pixels::Buffer(Arc::new(map)) } else { map[..w * h * 4].to_vec().into() };
+                    let f = Frame { w, h, data };
                     *latest.lock().unwrap() = Some((Arc::new(f), Instant::now()));
                     if meter {
                         crate::stats::DECODED.add(0);

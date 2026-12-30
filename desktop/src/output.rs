@@ -1,7 +1,14 @@
 //! Virtual camera, file recording and RTMP streaming.
 use crate::audio::RATE;
 use crate::config::Config;
-use crate::frame::Frame;
+use crate::frame::Shared;
+
+struct Held(Shared);
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.data
+    }
+}
 use crate::media::Pipe;
 use anyhow::{Context, Result};
 use gstreamer as gst;
@@ -119,9 +126,10 @@ impl Output {
         Ok(Output { pipe, video, audio, size: (w, h), finalize: false })
     }
 
-    pub fn video(&self, f: &Frame) {
+    /// The pipeline reads the picture where it is; it is shared, not copied.
+    pub fn video(&self, f: &Shared) {
         if (f.w, f.h) == self.size {
-            let _ = self.video.push_buffer(gst::Buffer::from_slice(f.data.clone()));
+            let _ = self.video.push_buffer(gst::Buffer::from_slice(Held(f.clone())));
         }
     }
     pub fn audio(&self, pcm: &[u8]) {

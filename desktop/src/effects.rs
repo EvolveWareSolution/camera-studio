@@ -478,7 +478,7 @@ mod tests {
     #[ignore]
     fn models_find_the_person() {
         let img = image::open(std::env::var("CAMERA_STUDIO_TEST_PHOTO").unwrap()).unwrap().to_rgba8();
-        let f = Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw() };
+        let f = Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw().into() };
         let face = detect(&load_face().unwrap(), &f).unwrap().expect("no face");
         println!("{face:?}");
         assert!(face.eyes.iter().all(|e| (e.0 - face.cx).abs() < face.w && (e.1 - face.cy).abs() < face.w));

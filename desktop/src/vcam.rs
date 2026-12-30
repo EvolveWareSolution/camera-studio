@@ -1,5 +1,5 @@
 //! The virtual camera other applications see.
-use crate::frame::Frame;
+use crate::frame::Shared;
 use anyhow::{Context, Result};
 
 pub const SETUP_HINT: &str = "Virtual camera is not set up: Settings, Devices, Reinstall virtual camera";
@@ -37,7 +37,7 @@ mod imp {
         pub fn wants_yuy2(&self) -> bool {
             self.yuy2
         }
-        pub fn send(&mut self, f: &Frame, yuy2: Option<Vec<u8>>) {
+        pub fn send(&mut self, f: &Shared, yuy2: Option<Vec<u8>>) {
             if !self.yuy2 {
                 self.out.video(f);
             } else if (f.w, f.h) == self.out.size {
@@ -81,7 +81,7 @@ mod imp {
         pub fn wants_yuy2(&self) -> bool {
             false
         }
-        pub fn send(&mut self, f: &Frame, _yuy2: Option<Vec<u8>>) {
+        pub fn send(&mut self, f: &Shared, _yuy2: Option<Vec<u8>>) {
             if self.sender.is_none() {
                 // Retry about once a second until an app opens the camera.
                 if self.wait == 0 {

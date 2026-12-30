@@ -1,15 +1,52 @@
 //! RGBA frames and the few drawing primitives the compositor needs.
 use crate::compose::{placement, Placement};
 use rayon::prelude::*;
+use gstreamer as gst;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Frame {
     pub w: usize,
     pub h: usize,
-    pub data: Vec<u8>,
+    pub data: Pixels,
 }
 pub type Shared = Arc<Frame>;
+
+/// The RGBA bytes of a picture: our own, or a capture buffer used where it is.
+/// Writing to a borrowed one copies it first.
+#[derive(Clone)]
+pub enum Pixels {
+    Own(Vec<u8>),
+    Buffer(Arc<gst::MappedBuffer<gst::buffer::Readable>>),
+}
+
+impl std::ops::Deref for Pixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Pixels::Own(v) => v,
+            Pixels::Buffer(b) => b.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for Pixels {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if let Pixels::Buffer(b) = self {
+            *self = Pixels::Own(b.as_slice().to_vec());
+        }
+        match self {
+            Pixels::Own(v) => v,
+            Pixels::Buffer(_) => unreachable!(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Pixels {
+    fn from(v: Vec<u8>) -> Pixels {
+        Pixels::Own(v)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct View {
@@ -45,7 +82,7 @@ impl Tap {
 
 impl Frame {
     pub fn new(w: usize, h: usize, rgba: [u8; 4]) -> Self {
-        Frame { w, h, data: rgba.repeat(w * h) }
+        Frame { w, h, data: rgba.repeat(w * h).into() }
     }
     #[inline]
     pub fn px(&self, x: usize, y: usize) -> [u8; 4] {

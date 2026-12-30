@@ -97,7 +97,7 @@ fn virtual_camera(r: &mut Report) {
         return r.check(false, "no \"Camera Studio\" device");
     };
     let sent = crate::output::Output::virtual_camera(&dev, 1280, 720, 30, false).and_then(|out| {
-        let frame = Frame::new(1280, 720, [40, 90, 160, 255]);
+        let frame = Arc::new(Frame::new(1280, 720, [40, 90, 160, 255]));
         for _ in 0..30 {
             out.video(&frame);
             std::thread::sleep(Duration::from_millis(33));
@@ -114,8 +114,8 @@ fn virtual_camera(r: &mut Report) {
 }
 
 fn picture(w: usize, h: usize) -> Shared {
-    let data = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, (i % 97) as u8, 255]).collect();
-    Arc::new(Frame { w, h, data })
+    let data: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, (i % 97) as u8, 255]).collect();
+    Arc::new(Frame { w, h, data: data.into() })
 }
 
 /// Average milliseconds of `f`, after one warm-up run.

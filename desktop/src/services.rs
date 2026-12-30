@@ -100,7 +100,7 @@ impl WebOverlay {
                     .output();
                 if let Ok(img) = image::open(&shot) {
                     let img = img.to_rgba8();
-                    let fr = Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw() };
+                    let fr = Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw().into() };
                     *f.lock().unwrap() = Some(Arc::new(fr));
                 }
                 std::thread::sleep(Duration::from_secs(3));

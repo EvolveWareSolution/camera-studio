@@ -366,7 +366,7 @@ impl Gpu {
         let data = self.unpack(&target.buffer, submitted.clone(), w * 4, h)?;
         let yuv = if yuy2 { Some(self.unpack(&target.yuv_buffer, submitted, w * 2, h)?) } else { None };
         self.usable()?;
-        Ok((Frame { w, h, data }, yuv))
+        Ok((Frame { w, h, data: data.into() }, yuv))
     }
 
     fn pack_yuy2(&self, encoder: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::Texture) {
@@ -448,14 +448,14 @@ pub mod tests {
     }
 
     pub fn picture(w: usize, h: usize, alpha: u8) -> Shared {
-        let data = (0..w * h).flat_map(|i| [((i % w) * 255 / w) as u8, ((i / w) * 255 / h) as u8, ((i % w / 16 + i / w / 16) % 2 * 200) as u8, alpha]).collect();
-        Arc::new(Frame { w, h, data })
+        let data: Vec<u8> = (0..w * h).flat_map(|i| [((i % w) * 255 / w) as u8, ((i / w) * 255 / h) as u8, ((i % w / 16 + i / w / 16) % 2 * 200) as u8, alpha]).collect();
+        Arc::new(Frame { w, h, data: data.into() })
     }
 
     /// Mean absolute difference per channel, and the share of channels off by more than 8.
     pub fn difference(a: &Frame, b: &Frame) -> (f32, f32) {
         assert_eq!((a.w, a.h), (b.w, b.h));
-        let d: Vec<u8> = a.data.iter().zip(&b.data).map(|(x, y)| x.abs_diff(*y)).collect();
+        let d: Vec<u8> = a.data.iter().zip(b.data.iter()).map(|(x, y)| x.abs_diff(*y)).collect();
         (d.iter().map(|&v| v as f32).sum::<f32>() / d.len() as f32, d.iter().filter(|&&v| v > 8).count() as f32 / d.len() as f32)
     }
 
