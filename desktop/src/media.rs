@@ -159,6 +159,19 @@ fn starts_stream(hevc: bool, data: &[u8]) -> bool {
 /// How long a decoder may take input without giving a picture before it counts as broken.
 const STALL: Duration = Duration::from_secs(3);
 const STALL_PACKETS: u32 = 30;
+/// Falling behind this often within `SLOW_WINDOW` means the decoder is too slow.
+const SLOW_TIMES: u32 = 3;
+const SLOW_WINDOW: Duration = Duration::from_secs(15);
+/// A new decoder is not judged while it starts up.
+const WARM_UP: Duration = Duration::from_secs(3);
+
+/// The decoder to use after `at` proved too slow: the next one not measured yet,
+/// otherwise the fastest one measured.
+fn faster(rates: &[Option<f32>], at: usize) -> usize {
+    (at + 1..rates.len()).find(|&i| rates[i].is_none()).unwrap_or_else(|| {
+        (0..rates.len()).filter(|&i| rates[i].is_some()).max_by(|&a, &b| rates[a].unwrap_or(0.0).total_cmp(&rates[b].unwrap_or(0.0))).unwrap_or(at)
+    })
+}
 
 /// Decoder for the H.264 / HEVC Annex-B stream from the phone. A GPU decoder that
 /// fails to start, reports an error or stays silent is replaced by the next one.
@@ -176,6 +189,11 @@ pub struct Decoder {
     wait_start: bool,
     /// The decoder fell behind; input is skipped up to the next key frame.
     behind: bool,
+    /// Pictures per second each decoder managed while it could not keep up.
+    rates: Vec<Option<f32>>,
+    started: Instant,
+    /// Start of the current window, times fallen behind and pictures decoded in it.
+    window: (Instant, u32, u32),
 }
 
 impl Decoder {
@@ -186,7 +204,8 @@ impl Decoder {
     fn with(hevc: bool, cpu_only: bool, list: Vec<Candidate>, latest: Latest) -> Result<Decoder> {
         let (at, pipe, src) = open(hevc, &list, 0, &latest)?;
         let seen = latest.lock().unwrap().as_ref().map(|f| f.1);
-        Ok(Decoder { hevc, cpu_only, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true, behind: false })
+        let rates = vec![None; list.len()];
+        Ok(Decoder { hevc, cpu_only, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true, behind: false, rates, started: Instant::now(), window: (Instant::now(), 0, 0) })
     }
 
     /// Name of the decoder in use, for the status line.
@@ -198,6 +217,7 @@ impl Decoder {
         let newest = self.latest.lock().unwrap().as_ref().map(|f| f.1);
         if newest != self.seen {
             (self.seen, self.unanswered, self.since) = (newest, 0, Instant::now());
+            self.window.2 += 1;
         }
         let error = self.pipe.error();
         let stalled = self.unanswered >= STALL_PACKETS && self.since.elapsed() >= STALL;
@@ -207,8 +227,9 @@ impl Decoder {
             let reason = error.unwrap_or_else(|| "no picture".into());
             eprintln!("video decoder {} failed: {reason}", self.label());
             let next = if last { self.at } else { self.at + 1 };
-            (self.at, self.pipe, self.src) = open(self.hevc, &self.list, next, &self.latest)?;
-            (self.unanswered, self.since, self.wait_start) = (0, Instant::now(), true);
+            // A broken decoder must never be picked again for its speed.
+            self.rates[self.at] = if last { None } else { Some(-1.0) };
+            self.switch(next)?;
         }
         if self.wait_start {
             if !starts_stream(self.hevc, data) {
@@ -217,7 +238,14 @@ impl Decoder {
             (self.wait_start, self.since) = (false, Instant::now());
         }
         // A full queue would drop single pictures, and those after them would look broken.
-        self.behind |= self.src.property::<u64>("current-level-buffers") >= 12;
+        let full = self.src.property::<u64>("current-level-buffers") >= 12;
+        if full && !self.behind && self.started.elapsed() >= WARM_UP {
+            self.fell_behind()?;
+            if self.wait_start {
+                return Ok(());
+            }
+        }
+        self.behind |= full;
         if self.behind && starts_stream(self.hevc, data) {
             self.behind = false;
         }
@@ -228,6 +256,33 @@ impl Decoder {
         }
         // Skipped input counts too, so that a stuck decoder is still replaced.
         self.unanswered += 1;
+        Ok(())
+    }
+
+    fn switch(&mut self, to: usize) -> Result<()> {
+        (self.at, self.pipe, self.src) = open(self.hevc, &self.list, to, &self.latest)?;
+        (self.unanswered, self.since, self.wait_start, self.behind) = (0, Instant::now(), true, false);
+        (self.started, self.window) = (Instant::now(), (Instant::now(), 0, 0));
+        Ok(())
+    }
+
+    fn fell_behind(&mut self) -> Result<()> {
+        if self.window.1 == 0 || self.window.0.elapsed() > SLOW_WINDOW {
+            self.window = (Instant::now(), 0, 0);
+        }
+        self.window.1 += 1;
+        if self.window.1 < SLOW_TIMES {
+            return Ok(());
+        }
+        let rate = self.window.2 as f32 / self.window.0.elapsed().as_secs_f32().max(0.001);
+        self.rates[self.at] = Some(rate);
+        let next = faster(&self.rates, self.at);
+        if next != self.at {
+            eprintln!("video decoder {} is too slow ({rate:.0} pictures a second)", self.label());
+            self.switch(next)?;
+        } else {
+            self.window = (Instant::now(), 0, 0);
+        }
         Ok(())
     }
 }
@@ -407,6 +462,14 @@ mod tests {
         assert_eq!(d.label(), "CPU");
         let got = latest.lock().unwrap().clone().expect("no picture after the fallback");
         assert_eq!((got.0.w, got.0.h), (320, 240));
+    }
+
+    #[test]
+    fn a_slow_decoder_gives_way_to_an_untried_then_to_the_fastest() {
+        assert_eq!(faster(&[Some(40.0), None, None], 0), 1);
+        assert_eq!(faster(&[Some(40.0), Some(20.0), None], 1), 2);
+        assert_eq!(faster(&[Some(40.0), Some(20.0), Some(30.0)], 2), 0);
+        assert_eq!(faster(&[Some(10.0), Some(20.0)], 1), 1);
     }
 
     #[test]
