@@ -6,6 +6,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaRecorder
 import kotlin.concurrent.thread
 
@@ -41,10 +42,19 @@ class Microphone(context: Context, private val link: Link) {
         record.startRecording()
         running = thread(name = "mic") {
             val chunk = ByteArray(1920) // 20 ms
+            val stamp = AudioTimestamp()
+            var frames = 0L // samples read so far
             while (!Thread.currentThread().isInterrupted) {
                 val n = record.read(chunk, 0, chunk.size)
                 if (n <= 0) break
-                link.audio(if (muted) ByteArray(n) else chunk.copyOf(n))
+                // When the first sample of this chunk reached the microphone.
+                val captured = if (record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                    stamp.nanoTime / 1000 - (stamp.framePosition - frames) * 1_000_000 / 48_000
+                } else {
+                    System.nanoTime() / 1000 - (n / 2) * 1_000_000L / 48_000
+                }
+                frames += n / 2
+                link.audio(if (muted) ByteArray(n) else chunk.copyOf(n), captured)
             }
             record.stop()
             record.release()

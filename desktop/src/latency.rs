@@ -26,6 +26,8 @@ pub struct Latency {
     phone: Option<f64>,
     link: f64,
     computer: f64,
+    /// When the newest phone microphone sample was taken (computer clock).
+    pub audio_end: Option<i64>,
 }
 
 fn smooth(old: f64, new: f64) -> f64 {
@@ -59,6 +61,18 @@ impl Latency {
         self.computer = if self.computer == 0.0 { ms } else { smooth(self.computer, ms) };
     }
 
+    /// Audio of `len_us` that the phone started recording at `captured` has arrived.
+    pub fn heard(&mut self, captured: i64, len_us: i64) {
+        if let Some((_, offset, _)) = self.clock {
+            self.audio_end = Some(captured + len_us - offset);
+        }
+    }
+
+    /// Capture to composed picture, in milliseconds.
+    pub fn video_ms(&self) -> Option<f64> {
+        self.phone.map(|p| p + self.link + self.computer)
+    }
+
     /// Text for the status line. Display delay is not part of it.
     pub fn summary(&self) -> Option<String> {
         let phone = self.phone?;
@@ -70,6 +84,16 @@ impl Latency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_time_is_brought_to_this_clock() {
+        let mut l = Latency::default();
+        l.heard(5_000_000, 20_000);
+        assert!(l.audio_end.is_none(), "unknown clocks");
+        l.pong(1_000, 5_003_000, 5_000);
+        l.heard(5_100_000, 20_000);
+        assert_eq!(l.audio_end, Some(120_000));
+    }
 
     #[test]
     fn delay_is_split_despite_different_clocks() {

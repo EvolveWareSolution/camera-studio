@@ -37,7 +37,8 @@ while time.time() - start < seconds:
     # Pretend the picture was captured 20 ms ago.
     send(2, bytes([0, 16]) + struct.pack(">qI", clock() - 20000, 20000) + units[n % len(units)])
     tone = b"".join(struct.pack("<h", 6000 if (i // 48) % 2 else -6000) for i in range(1600))
-    send(3, tone)
+    # 33 ms of sound recorded just before now.
+    send(4, struct.pack(">q", clock() - 40000) + tone)
     n += 1
     while True:
         answer_pings()

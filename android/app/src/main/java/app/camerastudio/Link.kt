@@ -8,6 +8,7 @@ import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
@@ -48,6 +49,8 @@ class Link(
     private val queue = LinkedBlockingDeque<Packet>()
     /** The computer understands capture times in video packets. */
     @Volatile private var timing = false
+    /** The computer also understands capture times on audio. */
+    @Volatile private var timedAudio = false
     @Volatile private var closed = false
     @Volatile private var socket: SSLSocket? = null
     @Volatile var connected = false
@@ -111,6 +114,7 @@ class Link(
             val hello = JSONObject().put("token", pairing.token).put("name", deviceName)
             queue.clear()
             timing = false
+            timedAudio = false
             write(Packet(1, JSONObject().put("hello", hello).toString().toByteArray()))
             out.flush()
             val reader = thread(name = "link-read") {
@@ -130,6 +134,7 @@ class Link(
                         }
                         if (json.has("welcome")) {
                             timing = json.optBoolean("timing")
+                            timedAudio = json.optBoolean("timedAudio")
                             connected = true
                             needsKeyFrame = true
                             onConnected(true)
@@ -173,8 +178,11 @@ class Link(
         send(2, body, capturedUs)
     }
 
-    fun audio(pcm: ByteArray) {
-        if (queue.size < 200) send(3, pcm)
+    /** [capturedUs] is when the first sample was recorded, on the System.nanoTime clock. */
+    fun audio(pcm: ByteArray, capturedUs: Long) {
+        if (queue.size >= 200) return
+        if (!timedAudio) return send(3, pcm)
+        send(4, ByteBuffer.allocate(8 + pcm.size).putLong(capturedUs).put(pcm).array())
     }
 
     private fun send(kind: Int, body: ByteArray, capturedUs: Long = -1) {

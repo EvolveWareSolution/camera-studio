@@ -29,6 +29,18 @@ fn pop(q: &Queue) -> [f32; BLOCK] {
     }
     out
 }
+/// Passes `block` through a delay of `want` samples.
+fn delayed(line: &mut VecDeque<f32>, block: &[f32], want: usize) -> [f32; BLOCK] {
+    line.extend(block);
+    while line.len() > want + BLOCK {
+        line.pop_front();
+    }
+    let mut out = [0.0; BLOCK];
+    if line.len() >= want + BLOCK {
+        out.iter_mut().zip(line.drain(..BLOCK)).for_each(|(o, s)| *o = s);
+    }
+    out
+}
 fn le_pcm(b: &[u8]) -> impl Iterator<Item = f32> + '_ {
     b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32)
 }
@@ -180,6 +192,9 @@ pub struct Mixer {
     mic: Queue,
     desktop: Queue,
     delay: VecDeque<f32>,
+    /// The microphone is held back by `hold` samples to match the phone's picture.
+    held: VecDeque<f32>,
+    hold: usize,
     denoise: Box<DenoiseState<'static>>,
     mic_name: String,
     mic_pipe: Option<Pipe>,
@@ -208,6 +223,8 @@ impl Mixer {
             mic: Default::default(),
             desktop: Default::default(),
             delay: VecDeque::new(),
+            held: VecDeque::new(),
+            hold: 0,
             denoise: DenoiseState::new(),
             mic_name: String::new(),
             mic_pipe: None,
@@ -241,9 +258,35 @@ impl Mixer {
         }
     }
 
-    /// Produce one 10 ms block of the mix as S16LE.
-    pub fn block(&mut self, cfg: &Config) -> Vec<u8> {
-        let mut mic = pop(if self.mic_name == "Phone" { &self.phone } else { &self.mic });
+    /// How long the microphone is being held back, in milliseconds.
+    pub fn held_ms(&self) -> usize {
+        self.hold * 1000 / RATE
+    }
+
+    /// `video`: how old the phone's picture is when composed, in ms. `heard`: when the
+    /// newest queued phone sample was taken. Sets how long to hold the microphone.
+    fn align(&mut self, video: Option<f64>, heard: Option<i64>) {
+        let age = if self.mic_name != "Phone" {
+            Some(20.0) // about what a local capture buffer holds
+        } else {
+            let queued = self.phone.lock().unwrap().len() as f64 * 1000.0 / RATE as f64;
+            heard.map(|t| (crate::latency::now_us() - t) as f64 / 1000.0 + queued)
+        };
+        let want = match (video, age) {
+            (Some(v), Some(a)) => ((v - a).clamp(0.0, 1000.0) * RATE as f64 / 1000.0) as usize,
+            _ => 0,
+        };
+        // Follow only real changes: every change drops or adds a bit of sound.
+        if want.abs_diff(self.hold) > RATE * 30 / 1000 || video.is_none() {
+            self.hold = want;
+        }
+    }
+
+    /// Produce one 10 ms block of the mix as S16LE. `sync` is (`video`, `heard`) of `align`.
+    pub fn block(&mut self, cfg: &Config, sync: (Option<f64>, Option<i64>)) -> Vec<u8> {
+        self.align(sync.0, sync.1);
+        let fresh = pop(if self.mic_name == "Phone" { &self.phone } else { &self.mic });
+        let mut mic = delayed(&mut self.held, &fresh, self.hold);
         if cfg.flag("audio.noise") {
             let mut clean = [0.0; BLOCK];
             self.denoise.process_frame(&mut clean, &mic);
@@ -259,15 +302,23 @@ impl Mixer {
         self.level = ((db + 60.0) / 60.0).clamp(0.0, 1.0).max(self.level - 0.03);
 
         let want = cfg.num("audio.delay") as usize * RATE / 1000;
-        self.delay.extend(mixed);
-        while self.delay.len() > want + BLOCK {
-            self.delay.pop_front();
-        }
-        let ready: Vec<f32> = if self.delay.len() >= want + BLOCK { self.delay.drain(..BLOCK).collect() } else { vec![0.0; BLOCK] };
+        let ready = delayed(&mut self.delay, &mixed, want);
         let bytes: Vec<u8> = ready.iter().flat_map(|s| (*s as i16).to_le_bytes()).collect();
         for (_, src) in [&self.monitor, &self.virtual_out].into_iter().flatten() {
             let _ = src.push_buffer(gst::Buffer::from_slice(bytes.clone()));
         }
         bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delayed_sound_comes_out_that_much_later() {
+        let mut line = VecDeque::new();
+        let out: Vec<f32> = (1..=4).flat_map(|n| delayed(&mut line, &[n as f32; BLOCK], 2 * BLOCK)).collect();
+        assert_eq!((out[0], out[BLOCK], out[2 * BLOCK], out[3 * BLOCK]), (0.0, 0.0, 1.0, 2.0));
     }
 }

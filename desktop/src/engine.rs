@@ -241,7 +241,12 @@ impl Engine {
             let now = Instant::now();
             // Audio catches up if a heavy video frame delayed us.
             while next_audio <= now {
-                let pcm = self.mixer.block(&cfg);
+                let sync = {
+                    let p = app.server.phone.lock().unwrap();
+                    let on = p.connected.is_some() && std::env::var_os("CAMERA_STUDIO_AUDIO_SYNC").is_none_or(|v| v != "0");
+                    (p.latency.video_ms().filter(|_| on), p.latency.audio_end)
+                };
+                let pcm = self.mixer.block(&cfg, sync);
                 self.records.iter().chain(&self.streams).for_each(|(_, o)| o.audio(&pcm));
                 next_audio += audio_step;
                 if now.saturating_duration_since(next_audio) > Duration::from_millis(300) {
@@ -265,7 +270,7 @@ impl Engine {
                     }
                     if self.tick % u64::from(fps) == 0 && std::env::var_os("CAMERA_STUDIO_LOG_DELAY").is_some() {
                         if let Some(d) = p.latency.summary() {
-                            eprintln!("{d}");
+                            eprintln!("{d}, audio held {} ms", self.mixer.held_ms());
                         }
                     }
                 }
@@ -816,6 +821,9 @@ impl Engine {
         state = format!("{state} · compose: {composed}");
         if let Some(d) = delay {
             state = format!("{state} · {d}");
+            if self.mixer.held_ms() > 0 {
+                state = format!("{state} · audio held {} ms", self.mixer.held_ms());
+            }
         }
         let anything = !cameras.is_empty() || layers.iter().any(|l| l.visible && l.kind != "camera" && l.kind != "screen") || self.sources.contains_key("screen");
         let mut v = app.view.lock().unwrap();

@@ -5,6 +5,7 @@
 //!   1 JSON control   (both directions)
 //!   2 video          [stream u8][flags u8: bit 0 = HEVC, bits 1-2 = rotation / 90, bit 3 = already mirrored][Annex-B access unit]
 //!   3 audio          S16LE 48 kHz mono
+//!   4 timed audio    capture time (8 bytes, µs on the phone clock), then as 3
 //! The first frame from the phone must be {"hello":{"token":..,"name":..}}.
 use crate::audio::Mixer;
 use crate::config::{config_dir, write_private, Config};
@@ -252,7 +253,7 @@ fn session(
                     p.usb = usb;
                     // A new connection is never sharing its screen yet.
                     cfg.set("phone.screen", json!(false));
-                    p.outbox = VecDeque::from([json!({"welcome": true, "timing": true})]);
+                    p.outbox = VecDeque::from([json!({"welcome": true, "timing": true, "timedAudio": true})]);
                     p.latency = Latency::default();
                     continue;
                 };
@@ -297,6 +298,13 @@ fn session(
                         phone.lock().unwrap().decoder[id as usize] = Some(d.label());
                     }
                     3 => Mixer::push_phone(&audio, &body),
+                    4 => {
+                        ensure!(body.len() >= 8, "short audio packet");
+                        let captured = i64::from_be_bytes(body[..8].try_into()?);
+                        let pcm = &body[8..];
+                        Mixer::push_phone(&audio, pcm);
+                        phone.lock().unwrap().latency.heard(captured, pcm.len() as i64 / 2 * 1_000_000 / crate::audio::RATE as i64);
+                    }
                     _ => bail!("unknown frame type {kind}"),
                 }
             }
