@@ -14,6 +14,8 @@ object Session {
     var preview: Surface? = null
 
     fun text(key: String) = values[key] as? String ?: ""
+    /** The theme the computer chose; Neon until it has said. */
+    fun theme() = text("general.theme").ifEmpty { "Neon" }
     fun flag(key: String, fallback: Boolean = false) = values[key] as? Boolean ?: fallback
     fun number(key: String, fallback: Float) = (values[key] as? Number)?.toFloat() ?: fallback
 }

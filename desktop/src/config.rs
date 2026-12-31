@@ -38,7 +38,7 @@ fn defaults() -> Map<String, Value> {
         "dest.Twitch": false, "dest.YouTube": false, "dest.Kick": false, "dest.Instagram": false,
         "dest.Facebook": false, "dest.Custom RTMP": false, "chat.channel": "",
         "out.both": false, "out.separate": false,
-        "general.language": "English", "general.theme": "Graphite", "general.autostart": false, "general.tray": true, "general.updates": true,
+        "general.language": "English", "general.theme": "Neon", "general.autostart": false, "general.tray": true, "general.updates": true,
         "video.resolution": "720p", "video.fps": "30 fps", "video.codec": "H.264", "video.decoder": "Auto", "video.compositor": "Auto", "video.hardware": true,
         "rec.format": "MP4", "rec.quality": "High", "rec.folder": home().join("Videos/Camera Studio"),
         "stream.bitrate": "6000 kbps",

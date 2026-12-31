@@ -17,7 +17,7 @@ QtObject {
         "Light": { bg: "#F2F4F4", surface: "#FFFFFF", surfaceHigh: "#E6EAEA", border: "#D3D9D9", outline: "#7D8687", text: "#16191A", textMuted: "#535B5C", primary: "#00695F", primaryText: "#FFFFFF" },
         "Neon": { bg: "#110C1F", surface: "#1B1430", surfaceHigh: "#281E46", border: "#362A5C", outline: "#7A6BA6", text: "#F6F2FF", textMuted: "#B7ABD8", primary: "#C8F53C", primaryText: "#17210A", danger: "#D81B60", success: "#2EE6C5" }
     })
-    readonly property var p: themes[s["general.theme"]] || themes["Graphite"]
+    readonly property var p: themes[s["general.theme"]] || themes["Neon"]
     // Color: semantic roles
     readonly property color bg: p.bg
     readonly property color surface: p.surface

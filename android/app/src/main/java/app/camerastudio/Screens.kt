@@ -45,7 +45,7 @@ private val themes = mapOf(
     "Light" to Palette(Color(0xFFF2F4F4), Color(0xFFFFFFFF), Color(0xFFE6EAEA), Color(0xFFD3D9D9), Color(0xFF16191A), Color(0xFF535B5C), Color(0xFF00695F), Color(0xFFFFFFFF)),
     "Neon" to Palette(Color(0xFF110C1F), Color(0xFF1B1430), Color(0xFF281E46), Color(0xFF362A5C), Color(0xFFF6F2FF), Color(0xFFB7ABD8), Color(0xFFC8F53C), Color(0xFF17210A)),
 )
-private val palette get() = themes[Session.text("general.theme")] ?: themes.getValue("Graphite")
+private val palette get() = themes[Session.theme()] ?: themes.getValue("Neon")
 private val Bg: Color get() = palette.bg
 private val Panel: Color get() = palette.panel
 private val High: Color get() = palette.high
@@ -54,8 +54,8 @@ private val Ink: Color get() = palette.ink
 private val Muted: Color get() = palette.muted
 private val Primary: Color get() = palette.primary
 private val OnPrimary: Color get() = palette.onPrimary
-private val Danger: Color get() = if (Session.text("general.theme") == "Neon") Color(0xFFD81B60) else Color(0xFFC9404A)
-private val Ok: Color get() = if (Session.text("general.theme") == "Neon") Color(0xFF2EE6C5) else Color(0xFF6FBF73)
+private val Danger: Color get() = if (Session.theme() == "Neon") Color(0xFFD81B60) else Color(0xFFC9404A)
+private val Ok: Color get() = if (Session.theme() == "Neon") Color(0xFF2EE6C5) else Color(0xFF6FBF73)
 
 private val persian = mapOf(
     "Connect to your computer" to "اتصال به رایانه",
@@ -95,7 +95,7 @@ fun App(
 ) {
     val rtl = Session.text("general.language") == "فارسی"
     CompositionLocalProvider(LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
-        val scheme = if (Session.text("general.theme") == "Light") lightColorScheme() else darkColorScheme()
+        val scheme = if (Session.theme() == "Light") lightColorScheme() else darkColorScheme()
         MaterialTheme(scheme.copy(primary = Primary, onPrimary = OnPrimary, background = Bg, surface = Panel, onSurface = Ink, surfaceVariant = High, outline = Border)) {
             Surface(Modifier.fillMaxSize(), color = Bg, contentColor = Ink) {
                 Box(Modifier.systemBarsPadding()) {

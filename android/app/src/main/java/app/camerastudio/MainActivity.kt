@@ -34,7 +34,7 @@ class MainActivity : ComponentActivity() {
         handle(intent)
         getPreferences(MODE_PRIVATE).getString("theme", null)?.let { Session.values.putIfAbsent("general.theme", it) }
         setContent {
-            val light = Session.text("general.theme") == "Light"
+            val light = Session.theme() == "Light"
             androidx.compose.runtime.SideEffect {
                 androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = light
             }
