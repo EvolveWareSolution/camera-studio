@@ -13,6 +13,18 @@ pub enum Op {
 }
 
 impl Op {
+    /// Whether this draws the very same thing: the same picture in the same place.
+    /// A picture that only exists on the GPU is never taken to be unchanged.
+    pub fn same(&self, other: &Op) -> bool {
+        match (self, other) {
+            (Op::Fill { rect: a, rgba: c }, Op::Fill { rect: b, rgba: d }) => a == b && c == d,
+            (Op::Draw { src: a, rect: r, view: v, opacity: o }, Op::Draw { src: b, rect: s, view: w, opacity: q }) => {
+                Arc::ptr_eq(a, b) && r == s && v == w && o == q
+            }
+            _ => false,
+        }
+    }
+
     /// Draw a whole GPU picture into `rect`.
     pub fn texture(tex: &wgpu::Texture, rect: [i32; 4]) -> Op {
         Op::Texture { tex: Arc::new(tex.clone()), rect, view: View::default() }

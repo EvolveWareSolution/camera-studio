@@ -48,7 +48,7 @@ impl From<Vec<u8>> for Pixels {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct View {
     /// Zoom factor (>= 1) and the point of the source to keep centred (0..1).
     pub zoom: f32,

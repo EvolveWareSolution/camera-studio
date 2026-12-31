@@ -90,6 +90,8 @@ struct Engine {
     last_scene: String,
     transition: Option<(Shared, Instant)>,
     canvas: Shared,
+    /// The picture composed while nothing moves, kept to be sent again.
+    still: Option<Still>,
     painter: Painter,
     gpu_fx: Option<GpuFx>,
     /// Rendered text, by content and size.
@@ -166,6 +168,21 @@ fn size_of(cfg: &Config) -> (usize, usize) {
         _ => (1280, 720),
     }
 }
+/// What `canvas` was painted from, and its YUY2 form if the virtual camera wants one.
+/// Holding the operations keeps their pictures alive, so none can be mistaken for another.
+struct Still {
+    ops: Vec<Op>,
+    size: (usize, usize),
+    painter: (bool, bool),
+    yuv: Option<Vec<u8>>,
+}
+
+impl Still {
+    fn matches(&self, ops: &[Op], size: (usize, usize), painter: (bool, bool)) -> bool {
+        self.size == size && self.painter == painter && self.ops.len() == ops.len() && self.ops.iter().zip(ops).all(|(a, b)| a.same(b))
+    }
+}
+
 /// Move the next composing time a little towards "shortly after a phone picture
 /// arrives". Composing on an unrelated clock lands next to the arrival time now
 /// and then, which shows one picture twice and skips the next: a visible stutter.
@@ -218,6 +235,7 @@ impl Engine {
             last_scene: String::new(),
             transition: None,
             canvas: Arc::new(Frame::new(1280, 720, [0, 0, 0, 255])),
+            still: None,
             painter: Painter::new(),
             gpu_fx: None,
             texts: HashMap::new(),
@@ -780,11 +798,25 @@ impl Engine {
         }
         // The painter converts for the virtual camera while the picture is still on the GPU.
         let yuy2 = self.vcam.as_ref().is_some_and(VirtualCam::wants_yuy2);
-        let (canvas, yuv) = self.painter.paint_with(w, h, &ops, cpu_only, yuy2);
-        self.canvas = Arc::new(canvas);
-
-        if let Some(v) = &mut self.vcam {
-            v.send(&self.canvas, yuv);
+        // With nothing moving, the picture is painted once and then only sent again, a few
+        // times a second, so that other programs keep seeing the virtual camera.
+        let idle = cameras.is_empty()
+            && !self.sources.contains_key("screen")
+            && self.records.is_empty()
+            && self.streams.is_empty()
+            && self.transition.is_none();
+        let changed = !idle || !self.still.as_ref().is_some_and(|s| s.matches(&ops, (w, h), (cpu_only, yuy2)));
+        if changed {
+            let (canvas, yuv) = self.painter.paint_with(w, h, &ops, cpu_only, yuy2);
+            self.canvas = Arc::new(canvas);
+            self.still = idle.then(|| Still { ops, size: (w, h), painter: (cpu_only, yuy2), yuv: yuv.clone() });
+            if let Some(v) = &mut self.vcam {
+                v.send(&self.canvas, yuv);
+            }
+        } else if self.tick % u64::from(fps_of(&cfg) / 5).max(1) == 0 {
+            if let Some(v) = &mut self.vcam {
+                v.send(&self.canvas, self.still.as_ref().and_then(|s| s.yuv.clone()));
+            }
         }
         let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
             let (pw, ph) = portrait_size(w, h);
