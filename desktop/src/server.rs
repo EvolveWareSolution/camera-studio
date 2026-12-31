@@ -291,11 +291,12 @@ fn session(
                             crate::stats::RECEIVED.add(body.len() - 2);
                         }
                         let cpu_only = cfg.text("video.decoder") == "CPU";
-                        if decoders.get(&id).is_none_or(|d| d.hevc != hevc || d.cpu_only != cpu_only) {
+                        let yuv = media::GPU_COLOUR.load(std::sync::atomic::Ordering::Relaxed);
+                        if decoders.get(&id).is_none_or(|d| d.hevc != hevc || d.cpu_only != cpu_only || d.yuv != yuv) {
                             // Free the old hardware decoder first; some GPUs allow only a few.
                             decoders.remove(&id);
                             let latest = phone.lock().unwrap().video[id as usize].clone();
-                            decoders.insert(id, media::Decoder::new(hevc, cpu_only, latest)?);
+                            decoders.insert(id, media::Decoder::new(hevc, cpu_only, yuv, latest)?);
                         }
                         let d = decoders.get_mut(&id).unwrap();
                         d.push(data)?;

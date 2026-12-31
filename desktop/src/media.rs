@@ -1,5 +1,6 @@
 //! Every capture path ends in an appsink that keeps only the latest RGBA frame.
 use crate::frame::{Frame, Pixels, Shared};
+use crate::yuv::Yuv;
 use anyhow::{anyhow, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -60,6 +61,10 @@ impl Drop for Pipe {
 }
 
 const RGBA_APPSINK: &str = "video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
+/// The decoder's own format, for a compositor that converts it on the GPU.
+const YUV_APPSINK: &str = "video/x-raw,format=(string){NV12,I420} ! appsink name=out sync=false max-buffers=1 drop=true";
+/// Set by the engine while it composes on the GPU.
+pub static GPU_COLOUR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const RGBA_SINK: &str = "videoconvert n-threads=4 ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=1 drop=true";
 
 /// `meter`: the phone video decoder counts its pictures.
@@ -73,7 +78,8 @@ fn collect(pipe: &Pipe, latest: Latest, meter: bool) -> Result<()> {
                 let st = sample.caps().and_then(|c| c.structure(0)).ok_or(gst::FlowError::Error)?;
                 let (w, h) = (st.get::<i32>("width").unwrap_or(0) as usize, st.get::<i32>("height").unwrap_or(0) as usize);
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
-                if w > 0 && h > 0 && buf.size() >= w * h * 4 {
+                let format = st.get::<&str>("format").unwrap_or("RGBA");
+                if w > 0 && h > 0 && (format != "RGBA" || buf.size() >= w * h * 4) {
                     // The input was stamped with the running time when it was pushed.
                     if let (true, Some(clock), Some(base), Some(pts)) = (timed, s.clock(), s.base_time(), buf.pts()) {
                         if let Some(took) = clock.time().checked_sub(base).and_then(|t| t.checked_sub(pts)) {
@@ -82,7 +88,14 @@ fn collect(pipe: &Pipe, latest: Latest, meter: bool) -> Result<()> {
                     }
                     // Exactly one tightly packed picture: keep GStreamer's buffer, no copy.
                     let map = sample.buffer_owned().ok_or(gst::FlowError::Error)?.into_mapped_buffer_readable().map_err(|_| gst::FlowError::Error)?;
-                    let data = if map.size() == w * h * 4 { Pixels::Buffer(Arc::new(map)) } else { map[..w * h * 4].to_vec().into() };
+                    let data = if format != "RGBA" {
+                        let colour = st.get::<&str>("colorimetry").ok();
+                        Pixels::Yuv(Arc::new(Yuv::new(format, w, h, colour, map).ok_or(gst::FlowError::Error)?))
+                    } else if map.size() == w * h * 4 {
+                        Pixels::Buffer(Arc::new(map))
+                    } else {
+                        map[..w * h * 4].to_vec().into()
+                    };
                     let f = Frame { w, h, data };
                     *latest.lock().unwrap() = Some((Arc::new(f), Instant::now()));
                     if meter {
@@ -110,7 +123,9 @@ fn has(element: &str) -> bool {
 ///
 /// Each GPU decoder is tried twice: with colour conversion on the GPU as well, then
 /// with conversion on the CPU for drivers that cannot produce RGBA.
-fn candidates(hevc: bool, cpu_only: bool) -> Vec<Candidate> {
+///
+/// With `yuv` nothing is converted here: each decoder hands over its own format.
+fn candidates(hevc: bool, cpu_only: bool, yuv: bool) -> Vec<Candidate> {
     let c = if hevc { "h265" } else { "h264" };
     let cpu_colour = "video/x-raw ! videoconvert n-threads=4";
     let mut list = Vec::new();
@@ -119,6 +134,19 @@ fn candidates(hevc: bool, cpu_only: bool) -> Vec<Candidate> {
             list.push(Candidate { label, chain });
         }
     };
+    // videoconvert passes NV12 and I420 through untouched; it only steps in for other formats.
+    if yuv {
+        let system = "video/x-raw ! videoconvert n-threads=4";
+        #[cfg(not(windows))]
+        let (first, download, name) = (format!("va{c}dec"), "", "VA-API");
+        #[cfg(windows)]
+        let (first, download, name) = (format!("d3d11{c}dec"), " ! d3d11download", "Direct3D 11");
+        add(name, &[&first], format!("{first}{download} ! {system}"));
+        let nv = format!("nv{c}dec");
+        add("NVDEC", &[&nv], format!("{nv} ! {system}"));
+        list.push(Candidate { label: "CPU", chain: format!("avdec_{c} max-threads=2 ! videoconvert n-threads=4") });
+        return list;
+    }
     #[cfg(not(windows))]
     {
         let va = format!("va{c}dec");
@@ -148,7 +176,7 @@ fn candidates(hevc: bool, cpu_only: bool) -> Vec<Candidate> {
 
 /// Every decoder this computer can try, for `--bench`.
 pub fn decoder_chains(hevc: bool) -> Vec<(&'static str, String)> {
-    candidates(hevc, false).into_iter().map(|c| (c.label, c.chain)).collect()
+    candidates(hevc, false, false).into_iter().map(|c| (c.label, c.chain)).collect()
 }
 
 /// True for an access unit a fresh decoder can start from (it carries the parameter sets).
@@ -180,6 +208,8 @@ fn faster(rates: &[Option<f32>], at: usize) -> usize {
 pub struct Decoder {
     pub hevc: bool,
     pub cpu_only: bool,
+    /// Pictures are handed over unconverted.
+    pub yuv: bool,
     list: Vec<Candidate>,
     at: usize,
     pipe: Pipe,
@@ -199,15 +229,15 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(hevc: bool, cpu_only: bool, latest: Latest) -> Result<Decoder> {
-        Decoder::with(hevc, cpu_only, candidates(hevc, cpu_only), latest)
+    pub fn new(hevc: bool, cpu_only: bool, yuv: bool, latest: Latest) -> Result<Decoder> {
+        Decoder::with(hevc, cpu_only, yuv, candidates(hevc, cpu_only, yuv), latest)
     }
 
-    fn with(hevc: bool, cpu_only: bool, list: Vec<Candidate>, latest: Latest) -> Result<Decoder> {
-        let (at, pipe, src) = open(hevc, &list, 0, &latest)?;
+    fn with(hevc: bool, cpu_only: bool, yuv: bool, list: Vec<Candidate>, latest: Latest) -> Result<Decoder> {
+        let (at, pipe, src) = open(hevc, yuv, &list, 0, &latest)?;
         let seen = latest.lock().unwrap().as_ref().map(|f| f.1);
         let rates = vec![None; list.len()];
-        Ok(Decoder { hevc, cpu_only, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true, behind: false, rates, started: Instant::now(), window: (Instant::now(), 0, 0) })
+        Ok(Decoder { hevc, cpu_only, yuv, list, at, pipe, src, latest, seen, unanswered: 0, since: Instant::now(), wait_start: true, behind: false, rates, started: Instant::now(), window: (Instant::now(), 0, 0) })
     }
 
     /// Name of the decoder in use, for the status line.
@@ -262,7 +292,7 @@ impl Decoder {
     }
 
     fn switch(&mut self, to: usize) -> Result<()> {
-        (self.at, self.pipe, self.src) = open(self.hevc, &self.list, to, &self.latest)?;
+        (self.at, self.pipe, self.src) = open(self.hevc, self.yuv, &self.list, to, &self.latest)?;
         (self.unanswered, self.since, self.wait_start, self.behind) = (0, Instant::now(), true, false);
         (self.started, self.window) = (Instant::now(), (Instant::now(), 0, 0));
         Ok(())
@@ -290,14 +320,15 @@ impl Decoder {
 }
 
 /// Start the first candidate from `from` on that can be launched.
-fn open(hevc: bool, list: &[Candidate], from: usize, latest: &Latest) -> Result<(usize, Pipe, gst_app::AppSrc)> {
+fn open(hevc: bool, yuv: bool, list: &[Candidate], from: usize, latest: &Latest) -> Result<(usize, Pipe, gst_app::AppSrc)> {
     let (caps, parse) = if hevc { ("video/x-h265", "h265parse") } else { ("video/x-h264", "h264parse") };
     let mut failure = anyhow!("no video decoder");
     for (i, c) in list.iter().enumerate().skip(from) {
         let start = || -> Result<(Pipe, gst_app::AppSrc)> {
             let pipe = Pipe::launch(&format!(
-                "appsrc name=in is-live=true format=time do-timestamp=true max-buffers=15 max-bytes=0 leaky-type=downstream caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {} ! {RGBA_APPSINK}",
-                c.chain
+                "appsrc name=in is-live=true format=time do-timestamp=true max-buffers=15 max-bytes=0 leaky-type=downstream caps={caps},stream-format=byte-stream,alignment=au ! {parse} ! {} ! {}",
+                c.chain,
+                if yuv { YUV_APPSINK } else { RGBA_APPSINK }
             ))?;
             collect(&pipe, latest.clone(), true)?;
             let src = pipe.src("in")?;
@@ -306,7 +337,7 @@ fn open(hevc: bool, list: &[Candidate], from: usize, latest: &Latest) -> Result<
         };
         match start() {
             Ok((pipe, src)) => {
-                eprintln!("video decoder: {}", c.label);
+                eprintln!("video decoder: {}{}", c.label, if yuv { ", colour on the GPU" } else { "" });
                 return Ok((i, pipe, src));
             }
             Err(e) => {
@@ -446,10 +477,10 @@ mod tests {
         let units = sample();
         let list = vec![
             Candidate { label: "broken", chain: format!("{broken} ! avdec_h264 ! videoconvert") },
-            candidates(false, true).remove(0),
+            candidates(false, true, false).remove(0),
         ];
         let latest = Latest::default();
-        let mut d = Decoder::with(false, false, list, latest.clone()).unwrap();
+        let mut d = Decoder::with(false, false, false, list, latest.clone()).unwrap();
         let mut switched = false;
         for unit in units.iter().cycle().take(240) {
             d.push(unit).unwrap();
@@ -482,6 +513,25 @@ mod tests {
     #[test]
     fn replaces_a_silent_decoder() {
         falls_back("identity drop-probability=1.0");
+    }
+
+    #[test]
+    fn hands_over_the_decoders_own_format_when_asked() {
+        if missing() {
+            return;
+        }
+        let latest = Latest::default();
+        let mut d = Decoder::new(false, true, true, latest.clone()).unwrap();
+        for unit in sample().iter().cycle().take(120) {
+            d.push(unit).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            if latest.lock().unwrap().is_some() {
+                break;
+            }
+        }
+        let got = latest.lock().unwrap().clone().expect("no picture");
+        assert!(matches!(got.0.data, Pixels::Yuv(_)));
+        assert_eq!(got.0.data.len(), 320 * 240 * 4);
     }
 
     #[test]

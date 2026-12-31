@@ -1,6 +1,7 @@
 //! wgpu (Vulkan, Direct3D 12 or OpenGL) version of the compositor.
 use crate::compose::{placement, Op};
-use crate::frame::{Frame, Shared, View};
+use crate::frame::{Frame, Pixels, Shared, View};
+use crate::yuv::Yuv;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +69,36 @@ const YUY2: &str = r#"
 }
 "#;
 
+/// A decoder's NV12 or I420 picture to RGBA, pixel for pixel.
+const CONVERT: &str = r#"
+struct C {
+    range: vec4f,   // luma offset, luma scale, chroma scale, 1 for NV12
+    matrix: vec4f,  // V to red, U and V from green, U to blue
+}
+@group(0) @binding(0) var<uniform> c: C;
+@group(0) @binding(1) var luma: texture_2d<f32>;
+@group(0) @binding(2) var first: texture_2d<f32>;
+@group(0) @binding(3) var second: texture_2d<f32>;
+@group(0) @binding(4) var linear: sampler;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let k = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(k * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let y = (textureLoad(luma, vec2i(pos.xy), 0).r - c.range.x) * c.range.y;
+    // A colour sample sits level with the left pixel of its pair and between the two rows.
+    let at = (pos.xy / 2.0 + vec2f(0.25, 0.0)) / vec2f(textureDimensions(first));
+    let a = textureSampleLevel(first, linear, at, 0.0);
+    let b = textureSampleLevel(second, linear, at, 0.0);
+    var uv = vec2f(a.r, b.r);
+    if c.range.w == 1.0 { uv = a.rg; }
+    uv = (uv - 128.0 / 255.0) * c.range.z;
+    return vec4f(y + c.matrix.x * uv.y, y - c.matrix.y * uv.x - c.matrix.z * uv.y, y + c.matrix.w * uv.x, 1.0);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Params {
@@ -95,6 +126,8 @@ struct Target {
 
 #[derive(Default)]
 struct Cache {
+    /// The planes of the last unconverted picture of each size and format, filled again each time.
+    planes: HashMap<(usize, usize, bool), [wgpu::Texture; 3]>,
     /// Textures of frames that are still alive, by the frame's address.
     frames: HashMap<usize, (Weak<Frame>, Arc<wgpu::Texture>)>,
     /// Textures of dead frames, ready to be filled again.
@@ -109,6 +142,7 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     yuy2: wgpu::RenderPipeline,
+    convert: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     blank: wgpu::Texture,
     cache: Mutex<Cache>,
@@ -193,9 +227,21 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(CONVERT.into()) });
+        let convert = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[Some(FORMAT.into())], compilation_options: Default::default() }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let blank = texture(&device, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
-        Ok(Gpu { name: format!("{} ({:?}) {}", info.name, info.backend, info.driver_info), device, queue, pipeline, yuy2, sampler, blank, cache: Default::default(), failed })
+        Ok(Gpu { name: format!("{} ({:?}) {}", info.name, info.backend, info.driver_info), device, queue, pipeline, yuy2, convert, sampler, blank, cache: Default::default(), failed })
     }
 
     pub fn usable(&self) -> Result<()> {
@@ -216,18 +262,80 @@ impl Gpu {
         let fits = |t: &Arc<wgpu::Texture>| t.width() as usize == f.w && t.height() as usize == f.h;
         let t = match cache.spare.iter().position(fits) {
             Some(i) => cache.spare.swap_remove(i),
-            None => Arc::new(texture(&self.device, f.w, f.h, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)),
+            None => {
+                let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+                Arc::new(texture(&self.device, f.w, f.h, usage))
+            }
         };
-        self.queue.write_texture(
-            t.as_image_copy(),
-            &f.data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(f.w as u32 * 4), rows_per_image: None },
-            t.size(),
-        );
+        match &f.data {
+            Pixels::Yuv(yuv) => self.convert_into(cache, yuv, &t),
+            data => self.queue.write_texture(
+                t.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(f.w as u32 * 4), rows_per_image: None },
+                t.size(),
+            ),
+        }
         if let Some((_, old)) = cache.frames.insert(key, (Arc::downgrade(f), t.clone())) {
             cache.spare.push(old);
         }
         Ok(t)
+    }
+
+    /// Upload the planes as they are and let a shader make RGBA of them.
+    fn convert_into(&self, cache: &mut Cache, yuv: &Yuv, to: &wgpu::Texture) {
+        let (w, h, nv12) = (yuv.w, yuv.h, yuv.nv12);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let chroma = if nv12 { wgpu::TextureFormat::Rg8Unorm } else { wgpu::TextureFormat::R8Unorm };
+        if cache.planes.len() >= 4 && !cache.planes.contains_key(&(w, h, nv12)) {
+            cache.planes.clear();
+        }
+        let planes = cache.planes.entry((w, h, nv12)).or_insert_with(|| {
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let plane = |w, h, format| texture_of(&self.device, w, h, format, usage);
+            [plane(w, h, wgpu::TextureFormat::R8Unorm), plane(cw, ch, chroma), plane(cw, ch, chroma)]
+        });
+        let data = yuv.raw();
+        // NV12 has two planes; its third entry repeats the second and is not uploaded.
+        for (tex, plane) in planes.iter().zip(yuv.planes()).take(if nv12 { 2 } else { 3 }) {
+            let layout = wgpu::TexelCopyBufferLayout { offset: plane.at as u64, bytes_per_row: Some(plane.stride as u32), rows_per_image: None };
+            self.queue.write_texture(tex.as_image_copy(), data, layout, tex.size());
+        }
+        let ([off, ys, cs], matrix) = yuv.matrix();
+        let values = [off, ys, cs, if nv12 { 1.0 } else { 0.0 }, matrix[0], matrix[1], matrix[2], matrix[3]];
+        let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes(&values), usage: wgpu::BufferUsages::UNIFORM });
+        let views: Vec<_> = planes.iter().enumerate().map(|(i, t)| if nv12 && i == 2 { &planes[1] } else { t }.create_view(&Default::default())).collect();
+        let texture = |binding: u32, i: usize| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(&views[i]) };
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.convert.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                texture(1, 0),
+                texture(2, 1),
+                texture(3, 2),
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let view = to.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.convert);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // Submitted now, so that the planes may be filled again for the next picture.
+        self.queue.submit([encoder.finish()]);
     }
 
     /// The bind group for one draw or fill on a `w` x `h` target. None: nothing to draw.
@@ -421,13 +529,17 @@ pub fn row_bytes(w: usize) -> usize {
 }
 
 pub fn texture(device: &wgpu::Device, w: usize, h: usize, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    texture_of(device, w, h, FORMAT, usage)
+}
+
+fn texture_of(device: &wgpu::Device, w: usize, h: usize, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
+        format,
         usage,
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -457,6 +569,26 @@ pub mod tests {
         assert_eq!((a.w, a.h), (b.w, b.h));
         let d: Vec<u8> = a.data.iter().zip(b.data.iter()).map(|(x, y)| x.abs_diff(*y)).collect();
         (d.iter().map(|&v| v as f32).sum::<f32>() / d.len() as f32, d.iter().filter(|&&v| v > 8).count() as f32 / d.len() as f32)
+    }
+
+    #[test]
+    fn converts_decoder_pictures_like_the_cpu() {
+        let Some(gpu) = gpu() else { return };
+        for format in ["NV12", "I420"] {
+            for (w, h) in [(640, 360), (322, 182)] {
+                let Some((yuv, _)) = crate::yuv::tests::sample(format, w, h, "bt709") else { return };
+                let frame = Arc::new(Frame { w, h, data: Pixels::Yuv(Arc::new(yuv)) });
+                let full = [0, 0, w as i32, h as i32];
+                // Twice, the second time into textures that are used again.
+                for _ in 0..2 {
+                    let again = Arc::new((*frame).clone());
+                    let got = gpu.paint(w, h, &[Op::Draw { src: again, rect: full, view: View::default(), opacity: 1.0 }]).unwrap();
+                    let want = Frame { w, h, data: frame.data.to_vec().into() };
+                    let (mean, off) = difference(&want, &got);
+                    assert!(mean < 1.5 && off < 0.02, "{format} {w}x{h}: {mean} {off}");
+                }
+            }
+        }
     }
 
     #[test]

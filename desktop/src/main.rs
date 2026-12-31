@@ -21,6 +21,7 @@ mod services;
 mod stats;
 mod text;
 mod ui;
+mod yuv;
 mod vcam;
 #[cfg(windows)]
 mod vcam_win;

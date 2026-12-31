@@ -18,6 +18,8 @@ pub type Shared = Arc<Frame>;
 pub enum Pixels {
     Own(Vec<u8>),
     Buffer(Arc<gst::MappedBuffer<gst::buffer::Readable>>),
+    /// Still in the decoder's compact format; reading the bytes converts it.
+    Yuv(Arc<crate::yuv::Yuv>),
 }
 
 impl std::ops::Deref for Pixels {
@@ -26,18 +28,19 @@ impl std::ops::Deref for Pixels {
         match self {
             Pixels::Own(v) => v,
             Pixels::Buffer(b) => b.as_slice(),
+            Pixels::Yuv(y) => y.rgba(),
         }
     }
 }
 
 impl std::ops::DerefMut for Pixels {
     fn deref_mut(&mut self) -> &mut [u8] {
-        if let Pixels::Buffer(b) = self {
-            *self = Pixels::Own(b.as_slice().to_vec());
+        if !matches!(self, Pixels::Own(_)) {
+            *self = Pixels::Own(self.to_vec());
         }
         match self {
             Pixels::Own(v) => v,
-            Pixels::Buffer(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }
@@ -97,6 +100,8 @@ impl Frame {
         }
         let Placement { k, cx, cy, sw, sh } = placement((src.w, src.h), rect, view);
         let w = self.w;
+        // Read once, outside the parallel loops: the first read may have to convert.
+        let pixels: &[u8] = &src.data;
         let op = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
         // Unscaled, pixel-aligned drawing (the usual case for camera frames) needs no resampling.
         let (ox, oy) = (cx - rw as f32 / 2.0, cy - rh as f32 / 2.0);
@@ -115,7 +120,7 @@ impl Frame {
                     return;
                 }
                 let from = (sy as usize * src.w + (x0 - rx + ox) as usize) * 4;
-                let from = &src.data[from..from + len];
+                let from = &pixels[from..from + len];
                 let to = &mut row[x0 as usize * 4..x0 as usize * 4 + len];
                 if from.chunks_exact(4).fold(255, |a, p| a & p[3]) == 255 {
                     to.copy_from_slice(from);
@@ -157,7 +162,7 @@ impl Frame {
         if columns.is_empty() {
             return;
         }
-        let data = &src.data[..];
+        let data = &pixels[..];
         self.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
             let dy = y as i32 - ry;
             if dy < 0 || dy >= rh {

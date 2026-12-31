@@ -721,6 +721,10 @@ impl Engine {
         }
 
         let cpu_only = cfg.text("video.compositor") == "CPU";
+        // With the GPU composing, it converts the decoder's pictures too. The variable
+        // goes back to converting on the CPU, should a driver get the colours wrong.
+        let gpu_colour = self.painter.gpu(cpu_only).is_some() && std::env::var_os("CAMERA_STUDIO_CPU_COLOR").is_none();
+        crate::media::GPU_COLOUR.store(gpu_colour, std::sync::atomic::Ordering::Relaxed);
         let mut ops = Vec::new();
         let mut texts = HashMap::new();
         let mut processed: Option<(Picture, View)> = None;

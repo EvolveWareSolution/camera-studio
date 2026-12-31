@@ -128,7 +128,8 @@ Kick, Instagram and Custom RTMP need the server URL from the platform. Keys are 
   `mesa-va-drivers-freeworld` from RPM Fusion.
 - Settings > Video > Picture processing: "Auto" puts the picture together on the GPU (Vulkan, Direct3D 12 or
   OpenGL) and falls back to the CPU. This covers the effects, the background and face models and turning the
-  picture.
+  picture. It also converts the colours of the phone's video, so the CPU does not have to. If the colours look
+  wrong, start the program with `CAMERA_STUDIO_CPU_COLOR=1`.
 - Linux virtual camera: its colour conversion runs on the GPU too. If an application stops seeing the camera,
   start the program with `CAMERA_STUDIO_VCAM_GPU=0`.
   Developers can compare the two paths with `CAMERA_STUDIO_GPU_TESTS=1 cargo test --release`.
