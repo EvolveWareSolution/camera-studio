@@ -276,6 +276,7 @@ Dock { text: win.live ? "End stream" : "Go live"; path: "M12 11v2M8 8a6 6 0 0 0 
                 }
                 Page {
                     Pick { label: "Resolution"; key: "video.resolution"; model: ["720p", "1080p", "4K"] }
+                    Pick { label: "Orientation"; key: "video.orientation"; model: ["Landscape", "Portrait"] }
                     Pick { label: "Frame rate"; key: "video.fps"; model: ["30 fps", "24 fps", "60 fps"] }
                     Pick { label: "Codec"; key: "video.codec"; model: ["H.264", "HEVC"] }
                     Pick { label: "Video decoding"; key: "video.decoder"; model: ["Auto", "CPU"] }

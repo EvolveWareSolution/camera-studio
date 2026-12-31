@@ -176,11 +176,17 @@ impl Settings {
     }
 }
 
+/// The size of everything that goes out: the chosen resolution, on its side for portrait.
 fn size_of(cfg: &Config) -> (usize, usize) {
-    match cfg.text("video.resolution").split(' ').next() {
+    let (long, short) = match cfg.text("video.resolution").split(' ').next() {
         Some("1080p") => (1920, 1080),
         Some("4K") => (3840, 2160),
         _ => (1280, 720),
+    };
+    if cfg.text("video.orientation") == "Portrait" {
+        (short, long)
+    } else {
+        (long, short)
     }
 }
 /// The size of the window's copy of a `w` x `h` canvas, given the space it has on screen.
@@ -321,7 +327,8 @@ impl Engine {
                         }
                     }
                 }
-                let what = format!("{}p, compose {}", size_of(&cfg).1, self.painter.label());
+                let (w, h) = size_of(&cfg);
+                let what = format!("{}p, compose {}", w.min(h), self.painter.label());
                 self.meter.frame(self.camera, started.elapsed(), fps, &what);
                 self.tick += 1;
                 let period = Duration::from_secs_f64(1.0 / fps as f64);
@@ -461,7 +468,8 @@ impl Engine {
         if cfg.flag("record") && self.records.is_empty() {
             let base = stamp();
             let mut plan = vec![("program".to_string(), (w, h))];
-            if cfg.flag("out.both") {
+            // A portrait programme needs no second, portrait copy.
+            if cfg.flag("out.both") && w > h {
                 plan.push(("portrait".into(), portrait_size(w, h)));
             }
             if cfg.flag("out.separate") {
@@ -746,8 +754,10 @@ impl Engine {
         let cam = |id, idx: &str, rect| Layer { id, kind: "camera".into(), value: idx.into(), rect, visible: true, grouped: false };
         if cfg.flag("layout.split") {
             layers.retain(|l| l.kind != "camera");
-            layers.insert(0, cam(0, "0", [0.0, 0.0, 0.5, 1.0]));
-            layers.insert(1, cam(0, "1", [0.5, 0.0, 0.5, 1.0]));
+            // Side by side, or one above the other on a portrait picture.
+            let (first, second) = if h > w { ([0.0, 0.0, 1.0, 0.5], [0.0, 0.5, 1.0, 0.5]) } else { ([0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]) };
+            layers.insert(0, cam(0, "0", first));
+            layers.insert(1, cam(0, "1", second));
         } else if cfg.flag("layout.pip") && cameras.len() > 1 {
             layers.push(cam(0, "1", [0.72, 0.04, 0.25, 0.25]));
         }
@@ -768,7 +778,7 @@ impl Engine {
                 (l.rect[2] * w as f32) as i32,
                 (l.rect[3] * h as f32) as i32,
             ];
-            let unit = h as f32 / 720.0;
+            let unit = w.min(h) as f32 / 720.0;
             match l.kind.as_str() {
                 "camera" => {
                     let idx: usize = l.value.parse().unwrap_or(0);
@@ -897,7 +907,7 @@ impl Engine {
         };
         let live = !self.streams.is_empty();
         let mut state = if live { "Live" } else if self.records.is_empty() { "Ready" } else { "Recording" }.to_string();
-        state = format!("{state}, {}p {} fps", h, fps_of(&cfg));
+        state = format!("{state}, {}p {} fps", w.min(h), fps_of(&cfg));
         if let Some(n) = connected {
             state = format!("{state} · {n}");
         }
@@ -937,7 +947,10 @@ fn accent(theme: &str) -> [u8; 4] {
     }
 }
 
-fn portrait_size(_w: usize, h: usize) -> (usize, usize) {
+fn portrait_size(w: usize, h: usize) -> (usize, usize) {
+    if h > w {
+        return (w, h);
+    }
     ((h * 9 / 16) & !1, h)
 }
 /// Still images and animated GIFs, with per-frame delays in milliseconds.
