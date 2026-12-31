@@ -56,7 +56,17 @@ class VideoEncoder(
             val best = video.bitrateRange.clamp(bitrate)
             rate = AdaptiveBitrate(best, maxOf(best / 4, video.bitrateRange.lower), link.drops)
             format.setInteger(MediaFormat.KEY_BIT_RATE, best)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            // Ask the encoder to run at full clock speed, so each picture leaves sooner.
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                // Some encoders refuse it; they work at their own pace.
+                android.util.Log.w("CameraStudio", "no operating rate", e)
+                codec.reset()
+                format.removeKey(MediaFormat.KEY_OPERATING_RATE)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             encoderSurface = codec.createInputSurface()
             codec.start()
         } catch (e: Exception) {
