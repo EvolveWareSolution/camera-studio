@@ -41,11 +41,17 @@ mod imp {
         pub fn wants_yuy2(&self) -> bool {
             self.yuy2
         }
-        pub fn send(&mut self, f: &Shared, yuy2: Option<Vec<u8>>) {
+        /// `f` is the canvas at full size, when it was read back.
+        pub fn send(&mut self, f: Option<&Shared>, yuy2: Option<Vec<u8>>) {
+            let (w, h) = self.out.size;
             if !self.yuy2 {
-                self.out.video(f);
-            } else if (f.w, f.h) == self.out.size {
-                self.out.yuy2(yuy2.unwrap_or_else(|| f.yuy2()));
+                if let Some(f) = f {
+                    self.out.video(f);
+                }
+            } else if let Some(y) = yuy2.or_else(|| f.filter(|f| (f.w, f.h) == (w, h)).map(|f| f.yuy2())) {
+                if y.len() == w * h * 2 {
+                    self.out.yuy2(y);
+                }
             }
         }
         pub fn broken(&self, size: (usize, usize)) -> bool {
@@ -90,7 +96,8 @@ mod imp {
         pub fn wants_yuy2(&self) -> bool {
             false
         }
-        pub fn send(&mut self, f: &Shared, _yuy2: Option<Vec<u8>>) {
+        pub fn send(&mut self, f: Option<&Shared>, _yuy2: Option<Vec<u8>>) {
+            let Some(f) = f else { return };
             if self.sender.is_none() {
                 // Retry about once a second until an app opens the camera.
                 if self.wait == 0 {

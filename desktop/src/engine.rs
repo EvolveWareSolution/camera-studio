@@ -1,7 +1,7 @@
 //! One thread that turns the configuration into running sources and outputs.
 use crate::compose::{Op, Painter};
 use crate::effects::Face;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Want};
 use crate::gpufx::{self, Effects as GpuFx};
 use crate::audio::{Mixer, VirtualMic, BLOCK, RATE};
 use crate::config::{load_json, save_json, Config};
@@ -16,7 +16,7 @@ use crate::services::{self, TwitchChat, WebOverlay};
 use crate::text::Text;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,9 @@ pub struct Snapshot {
 }
 
 pub struct App {
+    /// Room the window has for the preview, in screen pixels (width << 32 | height).
+    /// Zero while nobody can see it.
+    watching: AtomicU64,
     pub cfg: Arc<Config>,
     pub server: Server,
     pub scenes: Mutex<Scenes>,
@@ -49,6 +52,13 @@ pub struct App {
 }
 
 impl App {
+    pub fn watch(&self, w: u32, h: u32) {
+        self.watching.store(u64::from(w) << 32 | u64::from(h), Ordering::Relaxed);
+    }
+    fn watching(&self) -> (u32, u32) {
+        let v = self.watching.load(Ordering::Relaxed);
+        ((v >> 32) as u32, v as u32)
+    }
     pub fn notice(&self, s: impl Into<String>) {
         let s = s.into();
         eprintln!("{s}");
@@ -59,7 +69,7 @@ impl App {
 pub fn start(cfg: Arc<Config>, port: u16) -> anyhow::Result<(Arc<App>, std::thread::JoinHandle<()>)> {
     let mixer = Mixer::new();
     let server = Server::start(cfg.clone(), mixer.phone.clone(), port)?;
-    let app = Arc::new(App { cfg, server, scenes: Mutex::new(Scenes::load()), view: Default::default(), quit: false.into() });
+    let app = Arc::new(App { cfg, server, scenes: Mutex::new(Scenes::load()), view: Default::default(), quit: false.into(), watching: Default::default() });
     let a = app.clone();
     let t = std::thread::spawn(move || Engine::new(a, mixer).run());
     Ok((app, t))
@@ -89,7 +99,12 @@ struct Engine {
     framing: (f32, f32, f32),
     last_scene: String,
     transition: Option<(Shared, Instant)>,
+    /// The last canvas read back at full size; only kept up to date while something needs it.
     canvas: Shared,
+    /// What the window shows: usually a smaller copy.
+    shown: Shared,
+    /// What the last canvas was painted from, to paint it again for a transition.
+    last_ops: Vec<Op>,
     /// The picture composed while nothing moves, kept to be sent again.
     still: Option<Still>,
     painter: Painter,
@@ -168,17 +183,29 @@ fn size_of(cfg: &Config) -> (usize, usize) {
         _ => (1280, 720),
     }
 }
-/// What `canvas` was painted from, and its YUY2 form if the virtual camera wants one.
+/// The size of the window's copy of a `w` x `h` canvas, given the space it has on screen.
+/// None: no window is looking.
+fn preview_size((w, h): (usize, usize), (sw, sh): (u32, u32)) -> Option<(usize, usize)> {
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let k = (sw as f32 / w as f32).min(sh as f32 / h as f32).min(1.0);
+    let even = |v: usize| ((v as f32 * k).round() as usize).max(2) & !1;
+    Some((even(w), even(h)))
+}
+
+/// What was painted last, as far as it was read back.
 /// Holding the operations keeps their pictures alive, so none can be mistaken for another.
 struct Still {
     ops: Vec<Op>,
     size: (usize, usize),
-    painter: (bool, bool),
+    painter: (bool, Want),
+    full: bool,
     yuv: Option<Vec<u8>>,
 }
 
 impl Still {
-    fn matches(&self, ops: &[Op], size: (usize, usize), painter: (bool, bool)) -> bool {
+    fn matches(&self, ops: &[Op], size: (usize, usize), painter: (bool, Want)) -> bool {
         self.size == size && self.painter == painter && self.ops.len() == ops.len() && self.ops.iter().zip(ops).all(|(a, b)| a.same(b))
     }
 }
@@ -235,6 +262,8 @@ impl Engine {
             last_scene: String::new(),
             transition: None,
             canvas: Arc::new(Frame::new(1280, 720, [0, 0, 0, 255])),
+            shown: Arc::new(Frame::new(2, 2, [0, 0, 0, 255])),
+            last_ops: Vec::new(),
             still: None,
             painter: Painter::new(),
             gpu_fx: None,
@@ -292,7 +321,7 @@ impl Engine {
                         }
                     }
                 }
-                let what = format!("{}p, compose {}", self.canvas.h, self.painter.label());
+                let what = format!("{}p, compose {}", size_of(&cfg).1, self.painter.label());
                 self.meter.frame(self.camera, started.elapsed(), fps, &what);
                 self.tick += 1;
                 let period = Duration::from_secs_f64(1.0 / fps as f64);
@@ -409,7 +438,7 @@ impl Engine {
     fn outputs(&mut self) {
         let app = self.app.clone();
         let cfg = &app.cfg;
-        let (w, h) = (self.canvas.w, self.canvas.h);
+        let (w, h) = size_of(cfg);
         let fps = fps_of(cfg);
 
         // Virtual camera
@@ -702,7 +731,10 @@ impl Engine {
         let scene_name = cfg.text("scene");
         if scene_name != self.last_scene {
             let kind = cfg.text("layout.transition");
-            self.transition = (!self.last_scene.is_empty() && kind != "Cut").then(|| (self.canvas.clone(), Instant::now()));
+            self.transition = (!self.last_scene.is_empty() && kind != "Cut" && !self.last_ops.is_empty()).then(|| {
+                let cpu_only = cfg.text("video.compositor") == "CPU";
+                (Arc::new(self.painter.paint(w, h, &self.last_ops, cpu_only)), Instant::now())
+            });
             self.last_scene = scene_name.clone();
         }
         let mut layers: Vec<Layer> = {
@@ -802,6 +834,17 @@ impl Engine {
         }
         // The painter converts for the virtual camera while the picture is still on the GPU.
         let yuy2 = self.vcam.as_ref().is_some_and(VirtualCam::wants_yuy2);
+        // Bringing the whole canvas back from the GPU is costly, so only when somebody reads it.
+        let want = Want {
+            full: !self.records.is_empty() || !self.streams.is_empty() || self.vcam.as_ref().is_some_and(|v| !v.wants_yuy2()),
+            small: preview_size((w, h), app.watching()),
+            yuy2,
+        };
+        // A window as large as the canvas, or larger, is shown the canvas itself.
+        let want = match want.small {
+            Some(s) if s == (w, h) => Want { full: true, small: None, ..want },
+            _ => want,
+        };
         // With nothing moving, the picture is painted once and then only sent again, a few
         // times a second, so that other programs keep seeing the virtual camera.
         let idle = cameras.is_empty()
@@ -809,17 +852,24 @@ impl Engine {
             && self.records.is_empty()
             && self.streams.is_empty()
             && self.transition.is_none();
-        let changed = !idle || !self.still.as_ref().is_some_and(|s| s.matches(&ops, (w, h), (cpu_only, yuy2)));
+        let changed = !idle || !self.still.as_ref().is_some_and(|s| s.matches(&ops, (w, h), (cpu_only, want)));
+        self.last_ops = ops.clone();
         if changed {
-            let (canvas, yuv) = self.painter.paint_with(w, h, &ops, cpu_only, yuy2);
-            self.canvas = Arc::new(canvas);
-            self.still = idle.then(|| Still { ops, size: (w, h), painter: (cpu_only, yuy2), yuv: yuv.clone() });
+            let done = self.painter.paint_out(w, h, &ops, cpu_only, want);
+            let full = done.full.map(Arc::new);
+            if let Some(f) = &full {
+                self.canvas = f.clone();
+            }
+            if let Some(f) = done.small.map(Arc::new).or_else(|| full.clone()) {
+                self.shown = f;
+            }
+            self.still = idle.then(|| Still { ops, size: (w, h), painter: (cpu_only, want), full: full.is_some(), yuv: done.yuy2.clone() });
             if let Some(v) = &mut self.vcam {
-                v.send(&self.canvas, yuv);
+                v.send(full.as_ref(), done.yuy2);
             }
         } else if self.tick % u64::from(fps_of(&cfg) / 5).max(1) == 0 {
-            if let Some(v) = &mut self.vcam {
-                v.send(&self.canvas, self.still.as_ref().and_then(|s| s.yuv.clone()));
+            if let (Some(v), Some(s)) = (&mut self.vcam, &self.still) {
+                v.send(s.full.then_some(&self.canvas), s.yuv.clone());
             }
         }
         let portrait = self.records.iter().chain(&self.streams).any(|(n, _)| n == "portrait").then(|| {
@@ -863,7 +913,7 @@ impl Engine {
         }
         let anything = !cameras.is_empty() || layers.iter().any(|l| l.visible && l.kind != "camera" && l.kind != "screen") || self.sources.contains_key("screen");
         let mut v = app.view.lock().unwrap();
-        v.preview = anything.then(|| self.canvas.clone());
+        v.preview = anything.then(|| self.shown.clone());
         v.status = state;
         v.level = self.mixer.level;
         v.live = live;

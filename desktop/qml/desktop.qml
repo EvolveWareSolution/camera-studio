@@ -24,7 +24,13 @@ ApplicationWindow {
     LayoutMirroring.childrenInherit: true
 
     Binding { target: Theme; property: "s"; value: JSON.parse(backend.state) }
-    Timer { interval: 33; running: true; repeat: true; onTriggered: backend.tick() }
+    // The picture is only read back from the GPU as large as it is shown.
+    function reportPreview() {
+        const seen = win.visible && win.visibility !== Window.Minimized
+        backend.watch(seen ? Math.ceil(picture.width * Screen.devicePixelRatio) : 0,
+                      seen ? Math.ceil(picture.height * Screen.devicePixelRatio) : 0)
+    }
+    Timer { interval: 33; running: true; repeat: true; onTriggered: { win.reportPreview(); backend.tick() } }
     Timer { interval: 8; running: win.visible; repeat: true; onTriggered: backend.preview() }
     onClosing: function(close) { if (Theme.s["general.tray"] && tray.available) { close.accepted = false; win.hide() } else win.call("quit") }
     function reveal() { win.show(); win.raise(); win.requestActivate() }

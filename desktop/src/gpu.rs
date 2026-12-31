@@ -99,6 +99,47 @@ struct C {
 }
 "#;
 
+/// The canvas made smaller for the window: four samples for every pixel shown, so that
+/// thin lines survive up to a quarter of the size.
+const SHRINK: &str = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var linear: sampler;
+
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) at: vec2f,
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let c = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return V(vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0), c);
+}
+
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let d = fwidth(v.at) / 4.0;
+    return (textureSampleLevel(tex, linear, v.at - d, 0.0) + textureSampleLevel(tex, linear, v.at + d, 0.0)
+        + textureSampleLevel(tex, linear, v.at + vec2f(d.x, -d.y), 0.0) + textureSampleLevel(tex, linear, v.at + vec2f(-d.x, d.y), 0.0)) / 4.0;
+}
+"#;
+
+/// What to bring back from a painted canvas. Reading it all is the costly part.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Want {
+    /// The canvas at its own size.
+    pub full: bool,
+    /// A smaller copy of this size.
+    pub small: Option<(usize, usize)>,
+    /// The canvas as YUY2 (even widths only).
+    pub yuy2: bool,
+}
+
+#[derive(Default)]
+pub struct Painted {
+    pub full: Option<Frame>,
+    pub small: Option<Frame>,
+    pub yuy2: Option<Vec<u8>>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Params {
@@ -133,6 +174,8 @@ struct Cache {
     /// Textures of dead frames, ready to be filled again.
     spare: Vec<Arc<wgpu::Texture>>,
     targets: Vec<Target>,
+    /// Where the canvas is shrunk to, and its readback buffer.
+    small: Option<(wgpu::Texture, wgpu::Buffer)>,
 }
 
 pub struct Gpu {
@@ -143,6 +186,7 @@ pub struct Gpu {
     pipeline: wgpu::RenderPipeline,
     yuy2: wgpu::RenderPipeline,
     convert: wgpu::RenderPipeline,
+    shrink: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     blank: wgpu::Texture,
     cache: Mutex<Cache>,
@@ -239,9 +283,21 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(SHRINK.into()) });
+        let shrink = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[Some(FORMAT.into())], compilation_options: Default::default() }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let blank = texture(&device, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
-        Ok(Gpu { name: format!("{} ({:?}) {}", info.name, info.backend, info.driver_info), device, queue, pipeline, yuy2, convert, sampler, blank, cache: Default::default(), failed })
+        Ok(Gpu { name: format!("{} ({:?}) {}", info.name, info.backend, info.driver_info), device, queue, pipeline, yuy2, convert, shrink, sampler, blank, cache: Default::default(), failed })
     }
 
     pub fn usable(&self) -> Result<()> {
@@ -419,6 +475,12 @@ impl Gpu {
 
     /// `paint`, optionally with the same picture as YUY2 (even widths only).
     pub fn paint_with(&self, w: usize, h: usize, ops: &[Op], yuy2: bool) -> Result<(Frame, Option<Vec<u8>>)> {
+        let done = self.paint_out(w, h, ops, Want { full: true, small: None, yuy2 })?;
+        Ok((done.full.context("no picture")?, done.yuy2))
+    }
+
+    /// Paint `ops` over black and read back only what is wanted.
+    pub fn paint_out(&self, w: usize, h: usize, ops: &[Op], want: Want) -> Result<Painted> {
         self.usable()?;
         if w == 0 || h == 0 {
             bail!("empty canvas");
@@ -456,6 +518,13 @@ impl Gpu {
                 h,
             });
         }
+        if let Some((sw, sh)) = want.small {
+            if !cache.small.as_ref().is_some_and(|(t, _)| (t.width() as usize, t.height() as usize) == (sw, sh)) {
+                let tex = texture(&self.device, sw, sh, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row_bytes(sw) * sh) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+                cache.small = Some((tex, buffer));
+            }
+        }
         let target = cache.targets.iter().find(|t| t.w == w && t.h == h).unwrap();
         let view = target.tex.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -464,39 +533,62 @@ impl Gpu {
             let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes(tex.width() as usize) as u32), rows_per_image: None };
             encoder.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout }, tex.size());
         };
-        copy(&mut encoder, &target.tex, &target.buffer);
-        let yuy2 = yuy2 && w % 2 == 0;
+        if want.full {
+            copy(&mut encoder, &target.tex, &target.buffer);
+        }
+        let small = cache.small.as_ref().filter(|_| want.small.is_some());
+        if let Some((tex, buffer)) = small {
+            let entries = [
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ];
+            self.pass(&mut encoder, &self.shrink, &entries, &tex.create_view(&Default::default()));
+            copy(&mut encoder, tex, buffer);
+        }
+        let yuy2 = want.yuy2 && w % 2 == 0;
         if yuy2 {
             self.pack_yuy2(&mut encoder, &view, &target.yuv);
             copy(&mut encoder, &target.yuv, &target.yuv_buffer);
         }
         let submitted = self.queue.submit([encoder.finish()]).context("nothing was submitted")?;
-        let data = self.unpack(&target.buffer, submitted.clone(), w * 4, h)?;
-        let yuv = if yuy2 { Some(self.unpack(&target.yuv_buffer, submitted, w * 2, h)?) } else { None };
+        let frame = |buffer: &wgpu::Buffer, w: usize, h: usize| -> Result<Frame> {
+            Ok(Frame { w, h, data: self.unpack(buffer, submitted.clone(), w * 4, h)?.into() })
+        };
+        let mut done = Painted::default();
+        if want.full {
+            done.full = Some(frame(&target.buffer, w, h)?);
+        }
+        if let Some((tex, buffer)) = small {
+            done.small = Some(frame(buffer, tex.width() as usize, tex.height() as usize)?);
+        }
+        if yuy2 {
+            done.yuy2 = Some(self.unpack(&target.yuv_buffer, submitted.clone(), w * 2, h)?);
+        }
         self.usable()?;
-        Ok((Frame { w, h, data: data.into() }, yuv))
+        Ok(done)
     }
 
-    fn pack_yuy2(&self, encoder: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::Texture) {
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.yuy2.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(from) }],
-        });
-        let view = to.create_view(&Default::default());
+    /// One full-picture pass of `pipeline` onto `to`.
+    fn pass(&self, encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::RenderPipeline, entries: &[wgpu::BindGroupEntry], to: &wgpu::TextureView) {
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
+                view: to,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.yuy2);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    fn pack_yuy2(&self, encoder: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::Texture) {
+        let entries = [wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(from) }];
+        self.pass(encoder, &self.yuy2, &entries, &to.create_view(&Default::default()));
     }
 
     /// Read `rows` rows of `len` bytes, dropping the padding of the buffer.
@@ -589,6 +681,22 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn brings_back_only_what_is_wanted() {
+        let Some(gpu) = gpu() else { return };
+        let full = [0, 0, 1280, 720];
+        let ops = [Op::Draw { src: picture(1280, 720, 255), rect: full, view: View::default(), opacity: 1.0 }];
+        let done = gpu.paint_out(1280, 720, &ops, Want { full: false, small: Some((320, 180)), yuy2: true }).unwrap();
+        assert!(done.full.is_none());
+        assert_eq!(done.yuy2.unwrap().len(), 1280 * 720 * 2);
+        // The right way up and the right colours: compare with the CPU drawing it at that size.
+        let want = paint_cpu(320, 180, &[Op::Draw { src: picture(1280, 720, 255), rect: [0, 0, 320, 180], view: View::default(), opacity: 1.0 }]);
+        let (mean, _) = difference(&want, &done.small.unwrap());
+        assert!(mean < 6.0, "{mean}");
+        let none = gpu.paint_out(1280, 720, &ops, Want { full: false, small: None, yuy2: false }).unwrap();
+        assert!(none.full.is_none() && none.small.is_none() && none.yuy2.is_none());
     }
 
     #[test]

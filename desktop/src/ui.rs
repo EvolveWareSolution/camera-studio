@@ -67,6 +67,8 @@ pub struct Backend {
     tick: qt_method!(fn(&mut self)),
     /// Called more often than `tick`, so the preview keeps up with 60 fps.
     preview: qt_method!(fn(&mut self)),
+    /// Screen pixels the preview has; zero while the window cannot be seen.
+    watch: qt_method!(fn(&mut self, w: u32, h: u32)),
     set: qt_method!(fn(&mut self, key: QString, json_value: QString)),
     call: qt_method!(fn(&mut self, name: QString, arg: QString) -> QString),
 
@@ -111,6 +113,10 @@ impl Backend {
         if app.quit.load(Ordering::Relaxed) {
             qml_quit();
         }
+    }
+
+    fn watch(&mut self, w: u32, h: u32) {
+        self.app().watch(w, h);
     }
 
     fn preview(&mut self) {

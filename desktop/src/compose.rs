@@ -1,7 +1,7 @@
 //! One picture is described as a list of operations, then painted on the GPU or,
 //! when that is not possible, on the CPU. Both paths share the same geometry.
 use crate::frame::{Frame, Shared, View};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Painted, Want};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -97,14 +97,16 @@ impl Painter {
     }
 
     pub fn paint(&mut self, w: usize, h: usize, ops: &[Op], cpu_only: bool) -> Frame {
-        self.paint_with(w, h, ops, cpu_only, false).0
+        let done = self.paint_out(w, h, ops, cpu_only, Want { full: true, small: None, yuy2: false });
+        done.full.expect("a full picture was asked for")
     }
 
-    /// `paint`, with the picture also as YUY2 when asked for.
-    pub fn paint_with(&mut self, w: usize, h: usize, ops: &[Op], cpu_only: bool, yuy2: bool) -> (Frame, Option<Vec<u8>>) {
+    /// `paint`, bringing back what is wanted. The CPU has the whole picture anyway and
+    /// always gives it, without a smaller copy.
+    pub fn paint_out(&mut self, w: usize, h: usize, ops: &[Op], cpu_only: bool, want: Want) -> Painted {
         self.used_gpu = false;
         if let Some(gpu) = self.gpu(cpu_only) {
-            match gpu.paint_with(w, h, ops, yuy2) {
+            match gpu.paint_out(w, h, ops, want) {
                 Ok(done) => {
                     self.used_gpu = true;
                     return done;
@@ -116,8 +118,8 @@ impl Painter {
             }
         }
         let frame = paint_cpu(w, h, ops);
-        let yuv = (yuy2 && w % 2 == 0).then(|| frame.yuy2());
-        (frame, yuv)
+        let yuy2 = (want.yuy2 && w % 2 == 0).then(|| frame.yuy2());
+        Painted { full: Some(frame), small: None, yuy2 }
     }
 
     /// Stop using the GPU after it failed outside `paint`.
