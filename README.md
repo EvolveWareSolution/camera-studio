@@ -7,7 +7,7 @@
 **Turn an Android phone, webcam or DSLR into a studio camera for Linux and Windows.**
 
 [![build](https://github.com/EvolveWareSolution/camera-studio/actions/workflows/build.yml/badge.svg)](https://github.com/EvolveWareSolution/camera-studio/actions/workflows/build.yml)
-![version](https://img.shields.io/badge/version-0.2.4-blue)
+![version](https://img.shields.io/badge/version-0.2.5-blue)
 ![platforms](https://img.shields.io/badge/desktop-Linux%20%7C%20Windows-informational)
 ![phone](https://img.shields.io/badge/phone-Android%2011%2B-3ddc84)
 
