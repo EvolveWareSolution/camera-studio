@@ -263,6 +263,10 @@ fn session(
                         if let (Some(sent), Some(there)) = (v["pong"].as_i64(), v["t"].as_i64()) {
                             phone.lock().unwrap().latency.pong(sent, there, latency::now_us());
                         }
+                        let s = &v["stages"];
+                        if let (Some(c), Some(e), Some(q)) = (s["camera"].as_i64(), s["encoded"].as_i64(), s["queue"].as_i64()) {
+                            phone.lock().unwrap().latency.stages(c, e, q);
+                        }
                         for (k, val) in v["set"].as_object().into_iter().flatten() {
                             if phone_may_set(k) {
                                 cfg.set(k, val.clone());

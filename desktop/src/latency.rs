@@ -26,6 +26,8 @@ pub struct Latency {
     phone: Option<f64>,
     link: f64,
     computer: f64,
+    /// What the phone says about itself: camera, encoder and send queue, in milliseconds.
+    stages: Option<[f64; 3]>,
     /// When the newest phone microphone sample was taken (computer clock).
     pub audio_end: Option<i64>,
 }
@@ -61,6 +63,12 @@ impl Latency {
         self.computer = if self.computer == 0.0 { ms } else { smooth(self.computer, ms) };
     }
 
+    /// The phone's averages, in µs: age when the camera delivered the picture, age when
+    /// the encoder finished it, and the wait to be sent.
+    pub fn stages(&mut self, camera: i64, encoded: i64, queue: i64) {
+        self.stages = Some([camera, (encoded - camera).max(0), queue].map(|us| us as f64 / 1000.0));
+    }
+
     /// Audio of `len_us` that the phone started recording at `captured` has arrived.
     pub fn heard(&mut self, captured: i64, len_us: i64) {
         if let Some((_, offset, _)) = self.clock {
@@ -77,7 +85,10 @@ impl Latency {
     pub fn summary(&self) -> Option<String> {
         let phone = self.phone?;
         let total = phone + self.link + self.computer;
-        Some(format!("delay {total:.0} ms (phone {phone:.0} · link {:.0} · computer {:.0})", self.link, self.computer))
+        let inside = self.stages.map_or(String::new(), |[camera, encoder, queue]| format!(" [camera {camera:.0}, encoder {encoder:.0}, queue {queue:.0}]"));
+        let decode = DECODE_US.load(Ordering::Relaxed) / 1000;
+        let decode = if decode > 0 { format!(" [decode {decode}]") } else { String::new() };
+        Some(format!("delay {total:.0} ms (phone {phone:.0}{inside} · link {:.0} · computer {:.0}{decode})", self.link, self.computer))
     }
 }
 
@@ -104,5 +115,7 @@ mod tests {
         // Captured at 100 ms (computer time), sent 30 ms later, arriving 12 ms after that.
         l.arrived(5_100_000, 30_000, 142_000);
         assert_eq!(l.summary().unwrap(), "delay 42 ms (phone 30 · link 12 · computer 0)");
+        l.stages(18_000, 27_000, 2_000);
+        assert!(l.summary().unwrap().contains("phone 30 [camera 18, encoder 9, queue 2]"));
     }
 }

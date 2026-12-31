@@ -68,7 +68,7 @@ class StreamService : Service() {
 
     private fun connect(pairing: Pairing) {
         disconnect()
-        camera = CameraStreamer(this)
+        camera = CameraStreamer(this).apply { timed = true }
         val l = Link(
             pairing, "${Build.MANUFACTURER} ${Build.MODEL}",
             onConnected = { up -> main.post { Session.connected = up; if (up) apply() } },

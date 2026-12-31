@@ -1,5 +1,6 @@
 package app.camerastudio
 
+import android.os.SystemClock
 import android.util.Base64
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -33,7 +34,43 @@ data class Pairing(val host: String, val port: Int, val token: String, val finge
 }
 
 /** [capturedUs] is the picture's capture time on the System.nanoTime clock, or -1. */
-private class Packet(val kind: Int, val body: ByteArray, val capturedUs: Long = -1)
+private class Packet(val kind: Int, val body: ByteArray, val capturedUs: Long = -1) {
+    val queuedUs = System.nanoTime() / 1000
+}
+
+/**
+ * Where the main picture's time goes on the phone. Averages of the age at which the
+ * camera delivered it and the encoder finished it, and of its wait to be sent.
+ */
+object Stages {
+    const val CAMERA = 0
+    const val ENCODED = 1
+    const val QUEUE = 2
+    private val sum = LongArray(3)
+    private val count = IntArray(3)
+
+    @Synchronized fun add(stage: Int, us: Long) {
+        sum[stage] += us
+        count[stage]++
+    }
+
+    /** The averages in microseconds since the last call, or null without a full set. */
+    @Synchronized fun take(): JSONObject? {
+        val result = if (count.all { it > 0 }) {
+            JSONObject().put("camera", sum[CAMERA] / count[CAMERA]).put("encoded", sum[ENCODED] / count[ENCODED]).put("queue", sum[QUEUE] / count[QUEUE])
+        } else {
+            null
+        }
+        sum.fill(0)
+        count.fill(0)
+        return result
+    }
+
+    /** How old a picture stamped [pts] is, on whichever of the two clocks fits, or -1. */
+    fun age(pts: Long): Long = listOf(System.nanoTime() / 1000 - pts, SystemClock.elapsedRealtimeNanos() / 1000 - pts)
+        .filter { it in 0L..2_000_000L }
+        .minOrNull() ?: -1
+}
 
 /**
  * TLS connection to the desktop app. The server's certificate is self-signed, so it is
@@ -108,7 +145,9 @@ class Link(
                 out.writeByte(p.body[0].toInt())
                 out.writeByte(p.body[1].toInt() or 16)
                 out.writeLong(p.capturedUs)
-                out.writeInt((System.nanoTime() / 1000 - p.capturedUs).coerceIn(0, 60_000_000).toInt())
+                val now = System.nanoTime() / 1000
+                out.writeInt((now - p.capturedUs).coerceIn(0, 60_000_000).toInt())
+                if (p.body[0].toInt() == 0) Stages.add(Stages.QUEUE, now - p.queuedUs)
                 out.write(p.body, 2, p.body.size - 2)
             }
             val hello = JSONObject().put("token", pairing.token).put("name", deviceName)
@@ -145,7 +184,12 @@ class Link(
                     runCatching { s.close() }
                 }
             }
+            var reportedAt = 0L
             while (!closed && reader.isAlive) {
+                if (timing && SystemClock.elapsedRealtime() - reportedAt >= 1000) {
+                    reportedAt = SystemClock.elapsedRealtime()
+                    Stages.take()?.let { write(Packet(1, JSONObject().put("stages", it).toString().toByteArray())) }
+                }
                 val p = queue.poll(2, TimeUnit.SECONDS)
                 write(p ?: Packet(1, "{}".toByteArray()))
                 if (queue.isEmpty()) out.flush()

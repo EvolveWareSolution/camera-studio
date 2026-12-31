@@ -39,6 +39,8 @@ while time.time() - start < seconds:
     tone = b"".join(struct.pack("<h", 6000 if (i // 48) % 2 else -6000) for i in range(1600))
     # 33 ms of sound recorded just before now.
     send(4, struct.pack(">q", clock() - 40000) + tone)
+    if n % 30 == 0:
+        send(1, json.dumps({"stages": {"camera": 12000, "encoded": 20000, "queue": 1000}}).encode())
     n += 1
     while True:
         answer_pings()

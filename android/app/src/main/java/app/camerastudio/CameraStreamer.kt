@@ -7,6 +7,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Handler
@@ -29,6 +31,17 @@ data class CameraSettings(
 
 /** One open camera feeding the encoder and, optionally, the on-screen preview. */
 class CameraStreamer(context: Context) {
+    /** Set for the camera whose delay is reported. */
+    var timed = false
+
+    private val arrivals = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (!timed) return
+            val taken = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            val age = Stages.age(taken / 1000)
+            if (age >= 0) Stages.add(Stages.CAMERA, age)
+        }
+    }
     private val manager = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("camera").apply { start() }
     private val handler = Handler(thread.looper)
@@ -149,7 +162,7 @@ class CameraStreamer(context: Context) {
                 else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
             )
             request.set(CaptureRequest.FLASH_MODE, if (settings.torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
-            s.setRepeatingRequest(request.build(), null, handler)
+            s.setRepeatingRequest(request.build(), arrivals, handler)
         } catch (e: Exception) {
             android.util.Log.e("CameraStudio", "capture request", e)
         }

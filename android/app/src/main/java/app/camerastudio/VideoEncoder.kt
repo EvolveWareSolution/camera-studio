@@ -120,11 +120,10 @@ class VideoEncoder(
      * Cameras stamp with either that clock or the one that also counts time asleep.
      */
     private fun capturedAt(pts: Long): Long {
-        val now = System.nanoTime() / 1000
-        val age = listOf(now - pts, SystemClock.elapsedRealtimeNanos() / 1000 - pts)
-            .filter { it in 0L..2_000_000L }
-            .minOrNull() ?: return -1
-        return now - age
+        val age = Stages.age(pts)
+        if (age < 0) return -1
+        if (stream == 0) Stages.add(Stages.ENCODED, age)
+        return System.nanoTime() / 1000 - age
     }
 
     fun release() {
